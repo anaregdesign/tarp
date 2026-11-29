@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -25,6 +26,7 @@ func TestKeyCheckpointMeasurement(t *testing.T) {
 	if os.Getenv("TARP_KEY_CHECKPOINT_MEASURE") != "1" {
 		t.Skip("set TARP_KEY_CHECKPOINT_MEASURE=1 to run")
 	}
+	tracePhases := os.Getenv("TARP_KEY_CHECKPOINT_PHASES") == "1"
 	edges := edgePrefixData(true)
 	var keyBytes int
 	for i := range edges {
@@ -39,6 +41,13 @@ func TestKeyCheckpointMeasurement(t *testing.T) {
 		t.Fatalf("key bytes %d do not exceed the sort window", keyBytes)
 	}
 	opts := tarp.Options{IndexMode: tarp.IndexBTree, MaxRecordBytes: 64 << 10, TargetSegmentBytes: 4 << 20}
+	if value := os.Getenv("TARP_KEY_CHECKPOINT_SEGMENT_BYTES"); value != "" {
+		size, err := strconv.ParseInt(value, 10, 64)
+		if err != nil || size <= 0 {
+			t.Fatalf("TARP_KEY_CHECKPOINT_SEGMENT_BYTES must be a positive integer, got %q", value)
+		}
+		opts.TargetSegmentBytes = size
+	}
 	seed := newEdgePrefixFixture(t, opts, edges)
 	seedDir := engine.Observe((*engine.DB)(seed)).Dir()
 	if err := seed.Close(); err != nil {
@@ -86,18 +95,19 @@ func TestKeyCheckpointMeasurement(t *testing.T) {
 						trials := make(map[string]checkpointWriterTrial, len(arms))
 						for j := range arms {
 							arm := arms[(j+round)%len(arms)]
-							trial := measureKeyCheckpointWrites(t, orderedDir, opts, sorted, index.name, pattern, arm, round)
+							trial := measureKeyCheckpointWrites(t, orderedDir, opts, sorted, index.name, pattern, arm, round, tracePhases)
 							totals[arm] += len(trial.overlapSlots)
 							trials[arm] = trial
 						}
 						for _, arm := range arms[1:] {
-							reportPairedCheckpoint(t, index.name, pattern, arm, round, trials["foreground"], trials[arm])
+							reportPairedCheckpoint(t, index.name, pattern, arm, round, tracePhases, trials["foreground"], trials[arm])
 						}
 					}
 					for _, arm := range arms[1:] {
 						n := totals[arm]
 						keyCheckpointRow(t, map[string]any{"kind": "overlap_coverage", "index": index.name, "pattern": pattern,
-							"arm": arm, "overlapping_puts": n, "target": 1000, "target_met": n >= 1000})
+							"arm": arm, "overlapping_puts": n, "target": 1000, "target_met": n >= 1000,
+							"phase_diagnostic": tracePhases, "target_segment_bytes": opts.TargetSegmentBytes})
 					}
 				})
 			}
@@ -200,12 +210,13 @@ type checkpointWriterTrial struct {
 	totalRate    float64
 }
 
-func reportPairedCheckpoint(t *testing.T, index, pattern, arm string, round int, baseline, trial checkpointWriterTrial) {
+func reportPairedCheckpoint(t *testing.T, index, pattern, arm string, round int, tracePhases bool, baseline, trial checkpointWriterTrial) {
 	t.Helper()
 	row := map[string]any{
 		"kind": "paired_foreground", "index": index, "pattern": pattern, "arm": arm, "trial": round + 1,
 		"put_calls_per_second_ratio": trial.serviceRate / baseline.serviceRate,
 		"puts_per_second_ratio":      trial.totalRate / baseline.totalRate, "overlapping_puts": len(trial.overlapSlots),
+		"phase_diagnostic": tracePhases,
 	}
 	if len(trial.overlapSlots) != 0 {
 		matched, during := make([]int64, len(trial.overlapSlots)), make([]int64, len(trial.overlapSlots))
@@ -227,7 +238,7 @@ func reportPairedCheckpoint(t *testing.T, index, pattern, arm string, round int,
 // Measure one sorted-base trial. The initial mutations ensure that even the
 // first requested checkpoint has work. All arms receive the same foreground
 // calls. Normal automatic cleaning and parity protection stay enabled.
-func measureKeyCheckpointWrites(t *testing.T, source string, opts tarp.Options, edges []tarp.Entry, index, pattern, arm string, round int) checkpointWriterTrial {
+func measureKeyCheckpointWrites(t *testing.T, source string, opts tarp.Options, edges []tarp.Entry, index, pattern, arm string, round int, tracePhases bool) checkpointWriterTrial {
 	t.Helper()
 	const seedPuts, epochs, perEpoch = 64, 4, 256
 	dir := filepath.Join(t.TempDir(), "db")
@@ -235,14 +246,23 @@ func measureKeyCheckpointWrites(t *testing.T, source string, opts tarp.Options, 
 	// The IO seam reports actual encoded bytes accepted. The named points
 	// belong exclusively to the manual DATA checkpoint and its own parity.
 	var dataWrites, parityWrites atomic.Int64
-	core, err := engine.OpenWithIO(dir, engine.Options(opts), &storage.IO{Wrote: func(point string, n int) {
+	fs := &storage.IO{Wrote: func(point string, n int) {
 		switch point {
 		case "compact.segment.write", "compact.write":
 			dataWrites.Add(int64(n))
 		case "compact.parity.write":
 			parityWrites.Add(int64(n))
 		}
-	}})
+	}}
+	var phaseTrace *keyCheckpointPhaseTrace
+	var hooks *engine.Hooks
+	if tracePhases {
+		phaseTrace = &keyCheckpointPhaseTrace{phases: make(map[string]keyCheckpointPhaseSummary)}
+		fs.CheckpointPhase = phaseTrace.checkpointPhase
+		fs.Hook = phaseTrace.foregroundIO
+		hooks = &engine.Hooks{WriterWait: phaseTrace.writerWait}
+	}
+	core, err := engine.OpenWithHooks(dir, engine.Options(opts), fs, hooks)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -264,6 +284,10 @@ func measureKeyCheckpointWrites(t *testing.T, source string, opts tarp.Options, 
 	var checkpointTime, joinTime, writerBusy, overlapBusy, overlappingCallTime time.Duration
 	// Ignore writes from unmeasured base certification and fixture setup.
 	beforeDATA, beforePARITY := dataWrites.Load(), parityWrites.Load()
+	if phaseTrace != nil {
+		clear(phaseTrace.phases)
+	}
+	initialStats := db.Stats()
 	ctx := t.Context()
 	start := time.Now()
 	for epoch := range epochs {
@@ -280,11 +304,21 @@ func measureKeyCheckpointWrites(t *testing.T, source string, opts tarp.Options, 
 			<-ready
 		}
 		var calls [perEpoch]repackCall
+		var timing []keyCheckpointPutTiming
+		if phaseTrace != nil {
+			timing = make([]keyCheckpointPutTiming, perEpoch)
+		}
 		var putErr error
 		for i, put := range trace[seedPuts+epoch*perEpoch:][:perEpoch] {
+			if phaseTrace != nil {
+				phaseTrace.put = keyCheckpointPutTiming{}
+			}
 			calls[i].begin = time.Now()
 			putErr = db.Put(edges[put.slot].Key, put.value)
 			calls[i].end = time.Now()
+			if phaseTrace != nil {
+				timing[i] = phaseTrace.put
+			}
 			if putErr != nil {
 				break
 			}
@@ -305,11 +339,18 @@ func measureKeyCheckpointWrites(t *testing.T, source string, opts tarp.Options, 
 		if putErr != nil {
 			t.Fatal(putErr)
 		}
-		for _, call := range calls {
+		for i, call := range calls {
 			duration := call.end.Sub(call.begin)
 			writerBusy += duration
 			samples = append(samples, duration.Nanoseconds())
-			if arm != "foreground" && call.begin.Before(window.end) && call.end.After(window.start) {
+			overlaps := arm != "foreground" && call.begin.Before(window.end) && call.end.After(window.start)
+			if phaseTrace != nil {
+				phaseTrace.foreground.add(timing[i])
+				if overlaps {
+					phaseTrace.overlap.add(timing[i])
+				}
+			}
+			if overlaps {
 				overlapping = append(overlapping, duration.Nanoseconds())
 				overlapSlots = append(overlapSlots, len(samples)-1)
 				overlappingCallTime += duration
@@ -363,8 +404,93 @@ func measureKeyCheckpointWrites(t *testing.T, source string, opts tarp.Options, 
 		"overlap_writer_busy_ns": overlapBusy.Nanoseconds(), "overlapping_put_call_ns": overlappingCallTime.Nanoseconds(),
 		"checkpoint_data_written_bytes": writtenDATA, "checkpoint_parity_written_bytes": writtenPARITY,
 		"epochs": epochs, "verified_live_keys": len(expected),
+		"phase_diagnostic": tracePhases, "target_segment_bytes": opts.TargetSegmentBytes,
+		"initial_selected_data_bytes": initialStats.SelectedDataBytes, "initial_selected_segments": initialStats.SelectedSegments,
 	})
+	if phaseTrace != nil {
+		if arm != "foreground" && len(phaseTrace.phases) == 0 {
+			t.Fatal("checkpoint phase trace collected no events")
+		}
+		keyCheckpointRow(t, map[string]any{
+			"kind": "checkpoint_phases", "index": index, "pattern": pattern, "arm": arm, "trial": round + 1,
+			"target_segment_bytes": opts.TargetSegmentBytes, "phases": phaseTrace.phases,
+			"puts": len(samples), "overlapping_puts": len(overlapping), "checkpoint_window_ns": checkpointTime.Nanoseconds(),
+			"foreground": phaseTrace.foreground.summary(), "overlap": phaseTrace.overlap.summary(),
+		})
+	}
 	return trial
+}
+
+type keyCheckpointPhaseSummary struct {
+	Calls   int   `json:"calls"`
+	TotalNS int64 `json:"total_ns"`
+	MaxNS   int64 `json:"max_ns"`
+}
+
+type keyCheckpointPhaseTrace struct {
+	phases     map[string]keyCheckpointPhaseSummary
+	foreground keyCheckpointWriterPhases
+	overlap    keyCheckpointWriterPhases
+	waitStart  time.Time
+	syncStart  time.Time
+	put        keyCheckpointPutTiming
+}
+
+func (trace *keyCheckpointPhaseTrace) checkpointPhase(name string, elapsed time.Duration) {
+	summary := trace.phases[name]
+	summary.Calls++
+	summary.TotalNS += elapsed.Nanoseconds()
+	summary.MaxNS = max(summary.MaxNS, elapsed.Nanoseconds())
+	trace.phases[name] = summary
+}
+
+func (trace *keyCheckpointPhaseTrace) writerWait(acquired bool) {
+	if !acquired {
+		trace.waitStart = time.Now()
+		return
+	}
+	trace.put.wait = time.Since(trace.waitStart)
+}
+
+// Only the serial foreground writer uses data.sync. Rotations instead sync
+// under segment.sync, which can also belong to checkpoint capture.
+func (trace *keyCheckpointPhaseTrace) foregroundIO(point string) error {
+	switch point {
+	case "data.sync:before":
+		trace.syncStart = time.Now()
+	case "data.sync:after":
+		trace.put.dataSync = time.Since(trace.syncStart)
+		trace.put.dataSyncs++
+	}
+	return nil
+}
+
+type keyCheckpointPutTiming struct {
+	wait, dataSync time.Duration
+	dataSyncs      int
+}
+
+type keyCheckpointWriterPhases struct {
+	waits         []int64
+	waitNS        int64
+	dataSyncNS    int64
+	dataSyncCalls int
+}
+
+func (phases *keyCheckpointWriterPhases) add(timing keyCheckpointPutTiming) {
+	wait := timing.wait.Nanoseconds()
+	phases.waits = append(phases.waits, wait)
+	phases.waitNS += wait
+	phases.dataSyncNS += timing.dataSync.Nanoseconds()
+	phases.dataSyncCalls += timing.dataSyncs
+}
+
+func (phases *keyCheckpointWriterPhases) summary() map[string]any {
+	return map[string]any{
+		"writer_wait_calls": len(phases.waits), "writer_wait_total_ns": phases.waitNS,
+		"writer_wait_p99_ns": latency(phases.waits, int64(len(phases.waits)), 0).P99NS,
+		"data_sync_calls":    phases.dataSyncCalls, "data_sync_total_ns": phases.dataSyncNS,
+	}
 }
 
 func runKeyCheckpoint(ctx context.Context, db *tarp.DB, arm string) error {

@@ -104,6 +104,7 @@ jobs:
       - name: Measure checkpoint behavior
         env:
           CHECKPOINT_MEASUREMENT: ${{ inputs.mode }}
+          TARP_KEY_CHECKPOINT_PHASES: "1"
         run: bash benchmark/scripts/container-index-checkpoint.sh "$RUNNER_TEMP/$CHECKPOINT_MEASUREMENT" "$CHECKPOINT_MEASUREMENT"
       - name: Retain checkpoint measurements
         if: always()

@@ -24,6 +24,7 @@ docker run --rm --pull=never --platform "$platform" --cpus 2 --network none \
     --volume "$repo:/src:ro" --volume "$out:/out" --mount type=volume,dst=/data \
     --workdir /src -e GOTOOLCHAIN=local -e GOWORK=off -e GOPROXY=off -e GOMAXPROCS=2 \
     -e TMPDIR=/data/tmp -e "DRIVER=$driver" -e TARP_INDEX_CHECKPOINT_MEASURE=1 -e TARP_KEY_CHECKPOINT_MEASURE=1 \
+    -e TARP_KEY_CHECKPOINT_PHASES \
     -e "VERSION=$version" -e "IMAGE=$image" -e "REVISION=$revision" "$image" bash -euc '
     set -o pipefail
     mkdir -p "$TMPDIR"
@@ -34,6 +35,10 @@ docker run --rm --pull=never --platform "$platform" --cpus 2 --network none \
         uname -smr
         findmnt -T /data
     } | tee /out/environment.txt
-    go test -buildvcs=false -count=1 -timeout=12m -v -run "^${DRIVER}$" ./benchmark | tee /out/results.txt
+    pattern="^${DRIVER}$"
+    if [[ ${TARP_KEY_CHECKPOINT_PHASES:-} == 1 && $DRIVER == TestKeyCheckpointMeasurement ]]; then
+        pattern="$pattern/^(btree|memory)$/^(first|spread)$"
+    fi
+    go test -buildvcs=false -count=1 -timeout=12m -v -run "$pattern" ./benchmark | tee /out/results.txt
     grep -q "^--- PASS: ${DRIVER} " /out/results.txt
 '

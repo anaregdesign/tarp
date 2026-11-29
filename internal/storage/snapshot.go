@@ -120,6 +120,7 @@ func (c *DataCheckpoint) replayLive(ctx context.Context, history index.Backend, 
 	defer replay.abort()
 	buffer := make([]byte, 32<<10)
 	reader := bufio.NewReaderSize(nil, len(buffer))
+	scanStarted := fs.CheckpointTime()
 	for _, captured := range capture.Segments {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -232,6 +233,11 @@ func (c *DataCheckpoint) replayLive(ctx context.Context, history index.Backend, 
 			}
 		}
 	}
+	fs.ReportCheckpointPhase("copy.source.scan", scanStarted, fs.CheckpointTime())
+	finishStarted := fs.CheckpointTime()
+	defer func() {
+		fs.ReportCheckpointPhase("copy.source.replay_finish", finishStarted, fs.CheckpointTime())
+	}()
 	if len(c.reused) == 0 {
 		if err := replay.finish(); err != nil {
 			return err

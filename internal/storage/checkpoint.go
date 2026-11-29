@@ -141,6 +141,11 @@ func (c *DataCheckpoint) Copy(ctx context.Context, history index.Backend, live i
 	if err != nil {
 		return err
 	}
+	fs := c.store.IO
+	verifyStarted := fs.CheckpointTime()
+	defer func() {
+		fs.ReportCheckpointPhase("copy.source.verify_moves", verifyStarted, fs.CheckpointTime())
+	}()
 	// Verify the complete set against independently replayed DATA before the
 	// new checkpoint is allowed to replace its sources. An inconsistent derived
 	// index must never suppress the only surviving authoritative copy of a Put.

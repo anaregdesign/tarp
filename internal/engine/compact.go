@@ -100,13 +100,22 @@ func (db *DB) compactCheckpoint(ctx context.Context, mode checkpointMode) (Compa
 }
 
 func (db *DB) checkpointAttempt(ctx context.Context, mode checkpointMode) (result CompactResult, returned error) {
+	fs := db.store.IO
+	waitStarted := fs.CheckpointTime()
 	db.writer.Lock()
-	if err := ctx.Err(); err != nil {
+	holdStarted := fs.CheckpointTime()
+	unlockCapture := func() {
+		holdEnded := fs.CheckpointTime()
 		db.writer.Unlock()
+		fs.ReportCheckpointPhase("capture.wait", waitStarted, holdStarted)
+		fs.ReportCheckpointPhase("capture.hold", holdStarted, holdEnded)
+	}
+	if err := ctx.Err(); err != nil {
+		unlockCapture()
 		return result, operationError("compact", "wait", err)
 	}
 	if err := db.health(); err != nil {
-		db.writer.Unlock()
+		unlockCapture()
 		return result, err
 	}
 	ordered := mode == keyOrder || mode == keyRecovery
@@ -114,7 +123,7 @@ func (db *DB) checkpointAttempt(ctx context.Context, mode checkpointMode) (resul
 	if (mode == sourceOrder || mode == keyOrder && db.store.HasOrderedBase()) &&
 		db.store.Current.LastUserSequence == db.store.Catalog.CheckpointCutoffSequence && !hasDamage {
 		n, pinned, err := db.cleanupCheckpoint(ordered)
-		db.writer.Unlock()
+		unlockCapture()
 		return CompactResult{UnlinkedBytes: n, PinnedRetiredDataBytes: pinned}, compactCleanupError(err)
 	}
 	if mode == keyOrder && !hasDamage && db.store.Catalog.CheckpointCutoffSequence == 0 {
@@ -124,14 +133,14 @@ func (db *DB) checkpointAttempt(ctx context.Context, mode checkpointMode) (resul
 		liveBytes := db.stats.LiveRecordBytes
 		db.state.Unlock()
 		if err := db.store.CheckInitialOrderedSpace(liveBytes); err != nil {
-			db.writer.Unlock()
+			unlockCapture()
 			return result, operationError("compact", "space reserve", err)
 		}
 	}
 	if db.store.Current.ActiveCommittedEndOffset != format.SegmentHeaderBytes {
 		if err := db.sealActive(); err != nil {
 			db.storageFailure(err)
-			db.writer.Unlock()
+			unlockCapture()
 			// Sealing can publish a new active log at the old cutoff.
 			// The requested checkpoint has not reached publication.
 			op := operationError("compact", "rotation", err)
@@ -142,7 +151,7 @@ func (db *DB) checkpointAttempt(ctx context.Context, mode checkpointMode) (resul
 	capture, err := db.store.Capture()
 	if err != nil {
 		db.poison(err)
-		db.writer.Unlock()
+		unlockCapture()
 		return result, operationError("compact", "capture", err)
 	}
 	var liveCount int
@@ -153,7 +162,7 @@ func (db *DB) checkpointAttempt(ctx context.Context, mode checkpointMode) (resul
 	if !ordered || mode == keyRecovery || hasDamage || !db.store.HasOrderedBase() {
 		live = db.indexView()
 	}
-	db.writer.Unlock()
+	unlockCapture()
 	released := false
 	defer func() {
 		if !released {
@@ -214,6 +223,10 @@ func (db *DB) checkpointAttempt(ctx context.Context, mode checkpointMode) (resul
 		return discardErr
 	}
 	copyData := func(salvage bool) (err error) {
+		copyStarted := fs.CheckpointTime()
+		defer func() {
+			fs.ReportCheckpointPhase("copy", copyStarted, fs.CheckpointTime())
+		}()
 		if ordered && !salvage {
 			return checkpoint.CopyByKey(ctx, live, liveCount, moves, reserve)
 		}
@@ -257,7 +270,10 @@ func (db *DB) checkpointAttempt(ctx context.Context, mode checkpointMode) (resul
 		db.compactFailure(err)
 		return result, operationError("compact", "copy", err)
 	}
-	if err := checkpoint.Protect(ctx); err != nil {
+	protectStarted := fs.CheckpointTime()
+	err = checkpoint.Protect(ctx)
+	fs.ReportCheckpointPhase("protect", protectStarted, fs.CheckpointTime())
+	if err != nil {
 		return result, operationError("compact", "output parity", err)
 	}
 	oldData, newData := checkpointDataTotals(capture, checkpoint.Entries())
@@ -274,7 +290,9 @@ func (db *DB) checkpointAttempt(ctx context.Context, mode checkpointMode) (resul
 		return result, compactCleanupError(err)
 	}
 	maxBatch := storage.RelocationBatchCount
+	installStarted := fs.CheckpointTime()
 	err = checkpoint.Install()
+	installEnded := fs.CheckpointTime()
 	if err == nil {
 		db.layoutRemapping = true
 		db.resetParity()
@@ -286,10 +304,13 @@ func (db *DB) checkpointAttempt(ctx context.Context, mode checkpointMode) (resul
 	}
 	db.storageFailure(err)
 	db.writer.Unlock()
+	fs.ReportCheckpointPhase("install", installStarted, installEnded)
 	if err != nil {
 		return result, operationError("compact", "publication", err)
 	}
+	remapStarted := fs.CheckpointTime()
 	db.relocate(moves, maxBatch, "compact.remap:after", ordered && db.opts.IndexMode == IndexBTree)
+	fs.ReportCheckpointPhase("remap", remapStarted, fs.CheckpointTime())
 	capture.Release()
 	released = true
 	db.writer.Lock()
