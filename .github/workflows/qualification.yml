@@ -12,7 +12,7 @@ on:
         required: true
         default: probe
         type: choice
-        options: [probe, controls, campaign, runtime, measure, compact-compare, index-checkpoint, key-checkpoint]
+        options: [probe, controls, campaign, runtime, measure, compact-compare, index-checkpoint, key-checkpoint, checkpoint-compare]
       value-bytes:
         description: One bounded measurement profile; unused by other modes
         required: true
@@ -34,6 +34,11 @@ on:
         type: choice
         default: candidate
         options: [candidate, candidate-fixed]
+      checkpoint-compare-profile:
+        description: Select the bounded checkpoint pilot or the larger-than-cache comparison
+        type: choice
+        default: pilot
+        options: [pilot, pressure]
       group:
         description: Select a bounded group; complete all catalog exceeds the 192-case execution limit
         required: true
@@ -49,12 +54,12 @@ permissions:
   contents: read
 
 concurrency:
-  group: vm-qualification-${{ github.ref }}-${{ inputs.mode }}-${{ inputs.go-version }}-${{ inputs.group }}-${{ inputs.value-bytes }}-${{ inputs.compact-pair }}
+  group: vm-qualification-${{ github.ref }}-${{ inputs.mode }}-${{ inputs.go-version }}-${{ inputs.group }}-${{ inputs.value-bytes }}-${{ inputs.compact-pair }}-${{ inputs.checkpoint-compare-profile }}
   cancel-in-progress: false
 
 jobs:
   probe:
-    if: inputs.confirmation == 'disposable-vm-only' && inputs.mode != 'index-checkpoint' && inputs.mode != 'key-checkpoint'
+    if: inputs.confirmation == 'disposable-vm-only' && inputs.mode != 'index-checkpoint' && inputs.mode != 'key-checkpoint' && inputs.mode != 'checkpoint-compare'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -111,4 +116,26 @@ jobs:
         with:
           name: ${{ inputs.mode }}-${{ github.run_id }}
           path: ${{ runner.temp }}/${{ inputs.mode }}/
+          if-no-files-found: error
+
+  checkpoint-comparison:
+    if: inputs.mode == 'checkpoint-compare' && inputs.confirmation == 'disposable-vm-only'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - name: Check out the comparison candidate
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Compare manual checkpoint foreground latency
+        env:
+          CHECKPOINT_COMPARE_PROFILE: ${{ inputs.checkpoint-compare-profile }}
+        run: bash benchmark/scripts/container-checkpoint-compare.sh "$RUNNER_TEMP/checkpoint-compare" "$CHECKPOINT_COMPARE_PROFILE"
+      - name: Retain comparison evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: checkpoint-compare-${{ inputs.checkpoint-compare-profile }}-${{ github.run_id }}
+          path: ${{ runner.temp }}/checkpoint-compare/
           if-no-files-found: error
