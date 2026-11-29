@@ -198,7 +198,8 @@ func TestCheckpointRejectsAStaleLocationWithTheRightLiveCount(t *testing.T) {
 }
 
 // Ten times as many keys must move through the same fixed page caches. Test
-// charged residency directly so allocator and GC timing cannot mask growth.
+// charged residency directly and check that checkpoint replay avoids a second
+// packed B+tree while the relocation spool remains proportional to moved keys.
 func TestCheckpointSpoolsTenfoldGrowthWithinFixedPageCaches(t *testing.T) {
 	var smallBytes int64
 	for _, n := range []int{256, 2560} {
@@ -215,11 +216,10 @@ func TestCheckpointSpoolsTenfoldGrowthWithinFixedPageCaches(t *testing.T) {
 			}
 			defer history.Close()
 			liveMeter, historyMeter := live.(index.Meter), history.(index.Meter)
-			var livePeak, historyPeak uint64
+			var livePeak uint64
 			io := &IO{Hook: func(point string) error {
 				if point == "compact.record:after" {
 					livePeak = max(livePeak, liveMeter.Metrics().CacheBytes)
-					historyPeak = max(historyPeak, historyMeter.Metrics().CacheBytes)
 				}
 				return nil
 			}}
@@ -262,16 +262,19 @@ func TestCheckpointSpoolsTenfoldGrowthWithinFixedPageCaches(t *testing.T) {
 			checkpoint := store.NewDataCheckpoint(capture)
 			moves := store.NewRelocations()
 			defer moves.Close()
+			replayBefore := historyMeter.Metrics()
 			if err := checkpoint.Copy(t.Context(), history, view, moves, store.ReserveSnapshotSegment); err != nil {
 				t.Fatal(err)
 			}
-			// A sorted builder publishes its first cache pages after the DATA scan.
-			historyPeak = max(historyPeak, historyMeter.Metrics().CacheBytes)
-			if moves.count != n || moves.fd == nil || history.Count() != n {
-				t.Fatalf("spool count %d, replay count %d, want %d", moves.count, history.Count(), n)
+			if replayAfter := historyMeter.Metrics(); replayAfter != replayBefore || history.Count() != 0 {
+				t.Fatalf("replay used scratch B+tree pages: before %+v, after %+v, keys %d", replayBefore, replayAfter, history.Count())
 			}
-			if livePeak == 0 || historyPeak == 0 || livePeak > liveBudget || historyPeak > historyBudget {
-				t.Fatalf("foreground cache = %d, replay cache = %d", livePeak, historyPeak)
+			if moves.count != n || moves.fd == nil {
+				t.Fatalf("spooled %d relocations, want %d", moves.count, n)
+			}
+			livePeak = max(livePeak, liveMeter.Metrics().CacheBytes)
+			if livePeak == 0 || livePeak > liveBudget {
+				t.Fatalf("foreground cache = %d, want positive and at most %d", livePeak, liveBudget)
 			}
 			if len(moves.segments) > len(capture.Segments)+len(checkpoint.Entries()) {
 				t.Fatalf("spool retained %d DATA files", len(moves.segments))
@@ -308,8 +311,8 @@ func TestCheckpointSpoolsTenfoldGrowthWithinFixedPageCaches(t *testing.T) {
 			}
 			if smallBytes == 0 {
 				smallBytes = moves.bytes
-			} else if moves.bytes != 10*smallBytes || historyMeter.Metrics().PageReads == 0 {
-				t.Fatalf("spool grew from %d to %d bytes, replay page reads %d", smallBytes, moves.bytes, historyMeter.Metrics().PageReads)
+			} else if moves.bytes != 10*smallBytes {
+				t.Fatalf("spool grew from %d to %d bytes, want tenfold growth", smallBytes, moves.bytes)
 			}
 		})
 	}

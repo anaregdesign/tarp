@@ -17,7 +17,6 @@ import (
 	"time"
 
 	"github.com/anaregdesign/tarp/internal/format"
-	"github.com/anaregdesign/tarp/internal/index/memory"
 	"github.com/anaregdesign/tarp/internal/storage"
 )
 
@@ -728,32 +727,94 @@ func TestCompactVerifiesWouldBeReusedSnapshot(t *testing.T) {
 }
 
 func TestCompactReuseRejectsStaleIndexAndLiveByteHint(t *testing.T) {
-	db := newTestDBWithHooks(t, testOptions(), nil, parkedMaintenance())
-	mustPut(t, db, "key", "same value")
-	if _, err := db.Compact(t.Context()); err != nil {
-		t.Fatal(err)
+	for _, mode := range []IndexMode{IndexBTree, IndexMemory} {
+		t.Run(fmt.Sprint(mode), func(t *testing.T) {
+			opts := testOptions()
+			opts.IndexMode = mode
+			db := newTestDBWithHooks(t, opts, nil, parkedMaintenance())
+			mustPut(t, db, "key", "same value")
+			if _, err := db.Compact(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			old := testLoc(t, db, "key")
+			stale := db.indexView()
+			defer stale.Close()
+			mustPut(t, db, "key", "same value")
+			// Supply plausible-looking byte accounting and a stale derived view.
+			// Only replay can establish that the newer Put at another address wins.
+			old.Segment.LiveBytes.Store(old.RecordBytes)
+			capture, err := db.store.Capture()
+			old.Segment.LiveBytes.Store(0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer capture.Release()
+			history, err := db.newIndex()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer history.Close()
+			checkpoint := db.store.NewDataCheckpoint(capture)
+			defer checkpoint.Discard()
+			moves := db.store.NewRelocations()
+			defer moves.Close()
+			if err := checkpoint.Copy(t.Context(), history, stale, moves, db.store.ReserveSnapshotSegment); !errors.Is(err, storage.ErrCorrupt) {
+				t.Fatalf("accepted an unchecked snapshot winner: %v", err)
+			}
+		})
 	}
-	old := testLoc(t, db, "key")
-	stale := db.indexView()
-	defer stale.Close()
-	mustPut(t, db, "key", "same value")
-	// Supply plausible-looking byte accounting and a stale derived view.
-	// Only replay can establish that the newer Put at another address wins.
-	old.Segment.LiveBytes.Store(old.RecordBytes)
-	capture, err := db.store.Capture()
-	old.Segment.LiveBytes.Store(0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer capture.Release()
-	history := memory.New()
-	defer history.Close()
-	checkpoint := db.store.NewDataCheckpoint(capture)
-	defer checkpoint.Discard()
-	moves := db.store.NewRelocations()
-	defer moves.Close()
-	if err := checkpoint.Copy(t.Context(), history, stale, moves, db.store.ReserveSnapshotSegment); !errors.Is(err, storage.ErrCorrupt) {
-		t.Fatalf("accepted an unchecked snapshot winner: %v", err)
+}
+
+func TestCompactRejectsWrongReplayWinnerWithEqualCounts(t *testing.T) {
+	for _, tc := range []struct {
+		name, winnerKey string
+	}{
+		{"different key", "b"},
+		{"same key and size", "a"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			opts := testOptions()
+			opts.IndexMode = IndexBTree
+			db := newTestDBWithHooks(t, opts, nil, parkedMaintenance())
+			const value = "same value"
+			mustPut(t, db, "a", value)
+			stale := db.indexView()
+			defer stale.Close()
+			if tc.winnerKey != "a" {
+				if err := db.Delete([]byte("a")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			mustPut(t, db, tc.winnerKey, value)
+			sealForCleaning(t, db)
+
+			// The stale and authoritative views each have one live record.
+			// Only matching the independently replayed key and address can
+			// reject the obsolete record chosen by the stale view.
+			before := db.store.Current
+			capture, err := db.store.Capture()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer capture.Release()
+			history, err := db.newIndex()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer history.Close()
+			checkpoint := db.store.NewDataCheckpoint(capture)
+			defer checkpoint.Discard()
+			moves := db.store.NewRelocations()
+			defer moves.Close()
+			err = checkpoint.Copy(t.Context(), history, stale, moves, db.store.ReserveSnapshotSegment)
+			if !errors.Is(err, storage.ErrCorrupt) {
+				t.Fatalf("checkpoint accepted an obsolete winner: %v", err)
+			}
+			if db.store.Current != before {
+				t.Fatal("failed verification changed the selected frontier")
+			}
+			wantValue(t, db, tc.winnerKey, value)
+		})
 	}
 }
 

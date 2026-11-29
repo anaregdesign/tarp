@@ -114,10 +114,8 @@ func (w *outputWriter) Write(b []byte) (int, error) {
 // replayLive validates all captured DATA and selects output in source order.
 // The captured live index guides copying, but an independent replay must
 // confirm the winning records before any output is published.
-func (c *DataCheckpoint) replayLive(ctx context.Context, history index.Backend, live index.View, selectOutput func(string, Location) (io.Writer, error), reuse reuseSnapshot) error {
+func (c *DataCheckpoint) replayLive(ctx context.Context, replay *replayBuilder, live index.View, selectOutput func(string, Location) (io.Writer, error), reuse reuseSnapshot) error {
 	capture, fs := c.capture, c.store.IO
-	replay := newReplayBuilder(ctx, history, capture.Catalog.PrunedThroughSequence)
-	defer replay.abort()
 	buffer := make([]byte, 32<<10)
 	reader := bufio.NewReaderSize(nil, len(buffer))
 	for _, captured := range capture.Segments {
@@ -230,29 +228,6 @@ func (c *DataCheckpoint) replayLive(ctx context.Context, history index.Backend, 
 			if err := reuse(captured.Entry, &bounds); err != nil {
 				return err
 			}
-		}
-	}
-	if len(c.reused) == 0 {
-		if err := replay.finish(); err != nil {
-			return err
-		}
-		return ctx.Err()
-	}
-	// Replay can produce only a subset of the validated original addresses
-	// in each snapshot. Equality of the per-file counts proves that every
-	// original record still describes a live key.
-	winners := make(map[uint64]int64, len(c.reused))
-	if err := replay.finishWith(func(_ string, addr index.Address) error {
-		if _, kept := c.reused[addr.FileID]; kept {
-			winners[addr.FileID]++
-		}
-		return ctx.Err()
-	}); err != nil {
-		return err
-	}
-	for id, recordCount := range c.reused {
-		if winners[id] != recordCount {
-			return fmt.Errorf("%w: snapshot %d winners disagree with replay", ErrCorrupt, id)
 		}
 	}
 	return ctx.Err()
