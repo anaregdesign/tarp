@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"time"
 
 	"github.com/anaregdesign/tarp/internal/publication"
 )
@@ -25,6 +26,25 @@ type IO struct {
 	// during Open. For the covered catalog prefix, log suffix and full replay,
 	// DATA counts segment header bytes and encoded record bytes separately.
 	OpenRead func(kind string, n int)
+	// CheckpointPhase observes a checkpoint phase's wall time. The source-order
+	// scan, replay finish and relocation verification are all part of copy.
+	CheckpointPhase func(name string, start, end time.Time)
+}
+
+// CheckpointTime samples the phase clock only for an active observer.
+func (i *IO) CheckpointTime() time.Time {
+	if i != nil && i.CheckpointPhase != nil {
+		return time.Now()
+	}
+	return time.Time{}
+}
+
+// ReportCheckpointPhase delivers a completed interval. The caller may report
+// after releasing the writer gate to keep observer work outside the interval.
+func (i *IO) ReportCheckpointPhase(name string, start, end time.Time) {
+	if !start.IsZero() {
+		i.CheckpointPhase(name, start, end)
+	}
 }
 
 func (i *IO) Check(point string) error {

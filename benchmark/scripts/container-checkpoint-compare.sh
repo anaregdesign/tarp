@@ -5,7 +5,7 @@ set -euo pipefail
 out=${1:?usage: container-checkpoint-compare.sh RESULTS_DIRECTORY PROFILE}
 profile=${2:?missing checkpoint comparison profile}
 case "$profile" in
-    pilot|pressure) ;;
+    pilot|pressure|overlap) ;;
     *) echo "unknown checkpoint comparison profile: $profile" >&2; exit 2 ;;
 esac
 root=$(git rev-parse --show-toplevel)
@@ -21,16 +21,24 @@ for revision in base candidate; do
 done
 # Compile exactly the same driver against the two engine revisions.
 driver=benchmark/compact_compare_linux_test.go
-cp "$scratch/candidate/$driver" "$scratch/base/$driver"
+if [[ $profile != overlap ]]; then
+    cp "$scratch/candidate/$driver" "$scratch/base/$driver"
+fi
 
 curl -fsSL --retry 2 'https://go.dev/dl/?mode=json' -o "$out/go-releases.json"
 version=$(python3 -c 'import json,sys
 print(max((v["version"] for v in json.load(open(sys.argv[1])) if v["stable"]), key=lambda v: tuple(map(int, v[2:].split(".")))))' "$out/go-releases.json")
 platform=$(docker version --format '{{.Server.Os}}/{{.Server.Arch}}')
-docker pull --platform "$platform" "golang:${version#go}-bookworm" > "$out/image-pull.log"
-digest=$(awk '/^Digest: sha256:/ {print $2}' "$out/image-pull.log")
+digest=${CHECKPOINT_COMPARE_IMAGE_DIGEST:-}
+if [[ -z $digest ]]; then
+    docker pull --platform "$platform" "golang:${version#go}-bookworm" > "$out/image-pull.log"
+    digest=$(awk '/^Digest: sha256:/ {print $2}' "$out/image-pull.log")
+fi
 [[ $digest =~ ^sha256:[a-f0-9]{64}$ ]]
 image=docker.io/library/golang@$digest
+if [[ -n ${CHECKPOINT_COMPARE_IMAGE_DIGEST:-} ]]; then
+    docker pull --platform "$platform" "$image" > "$out/image-pull.log"
+fi
 cpus=$(python3 -c 'import os
 available = sorted(os.sched_getaffinity(0))
 if len(available) < 2:

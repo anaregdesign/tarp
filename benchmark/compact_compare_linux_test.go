@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -24,27 +25,69 @@ const (
 )
 
 type checkpointComparisonTrial struct {
-	Revision          string  `json:"revision"`
-	Round             int     `json:"round"`
-	Index             string  `json:"index"`
-	Updates           string  `json:"updates"`
-	KeyBytes          int     `json:"key_bytes"`
-	Arm               string  `json:"arm"`
-	SegmentTarget     int64   `json:"segment_target_bytes"`
-	SelectedDATA      uint64  `json:"selected_data_bytes"`
-	SelectedSegments  uint64  `json:"selected_segments"`
-	MemoryLimit       uint64  `json:"memory_limit_bytes"`
-	CacheFileBefore   uint64  `json:"cgroup_file_bytes_before"`
-	CacheFileAfter    uint64  `json:"cgroup_file_bytes_after"`
-	CacheFileRefaults uint64  `json:"cgroup_file_refaults"`
-	ProcessReadBytes  uint64  `json:"process_read_bytes"`
-	CheckpointNS      int64   `json:"checkpoint_ns"`
-	JoinNS            int64   `json:"join_ns"`
-	ElapsedNS         int64   `json:"elapsed_ns"`
-	PutNS             []int64 `json:"put_ns"`
-	OverlapSlots      []int   `json:"overlap_slots"`
-	VerifiedKeys      uint64  `json:"verified_keys"`
-	VerifiedSequence  uint64  `json:"verified_sequence"`
+	Revision          string                     `json:"revision"`
+	Round             int                        `json:"round"`
+	Index             string                     `json:"index"`
+	Updates           string                     `json:"updates"`
+	KeyBytes          int                        `json:"key_bytes"`
+	Arm               string                     `json:"arm"`
+	SegmentTarget     int64                      `json:"segment_target_bytes"`
+	SelectedDATA      uint64                     `json:"selected_data_bytes"`
+	SelectedSegments  uint64                     `json:"selected_segments"`
+	MemoryLimit       uint64                     `json:"memory_limit_bytes"`
+	CacheFileBefore   uint64                     `json:"cgroup_file_bytes_before"`
+	CacheFileAfter    uint64                     `json:"cgroup_file_bytes_after"`
+	CacheFileRefaults uint64                     `json:"cgroup_file_refaults"`
+	ProcessReadBytes  uint64                     `json:"process_read_bytes"`
+	CheckpointNS      int64                      `json:"checkpoint_ns"`
+	JoinNS            int64                      `json:"join_ns"`
+	ElapsedNS         int64                      `json:"elapsed_ns"`
+	PutNS             []int64                    `json:"put_ns"`
+	OverlapSlots      []int                      `json:"overlap_slots"`
+	VerifiedKeys      uint64                     `json:"verified_keys"`
+	VerifiedSequence  uint64                     `json:"verified_sequence"`
+	PutSpans          []checkpointComparisonSpan `json:"put_spans,omitempty"`
+	CheckpointPhases  []checkpointComparisonSpan `json:"checkpoint_phases,omitempty"`
+}
+
+type checkpointComparisonSpan struct {
+	Phase   string `json:"phase,omitempty"`
+	Epoch   int    `json:"epoch"`
+	StartNS int64  `json:"start_ns"`
+	EndNS   int64  `json:"end_ns"`
+}
+
+type checkpointComparisonTrace struct {
+	mu     sync.Mutex
+	origin time.Time
+	epoch  int
+	phases []checkpointComparisonSpan
+}
+
+var openCheckpointComparisonTrace func(string, tarp.Options, *checkpointComparisonTrace) (*tarp.DB, error)
+
+func (trace *checkpointComparisonTrace) begin(epoch int, origin time.Time) {
+	trace.mu.Lock()
+	trace.origin, trace.epoch = origin, epoch
+	trace.mu.Unlock()
+}
+
+func (trace *checkpointComparisonTrace) observe(phase string, start, end time.Time) {
+	trace.mu.Lock()
+	defer trace.mu.Unlock()
+	if trace.origin.IsZero() || start.Before(trace.origin) {
+		return
+	}
+	trace.phases = append(trace.phases, checkpointComparisonSpan{
+		Phase: phase, Epoch: trace.epoch, StartNS: start.Sub(trace.origin).Nanoseconds(), EndNS: end.Sub(trace.origin).Nanoseconds(),
+	})
+}
+
+func (trace *checkpointComparisonTrace) finish() []checkpointComparisonSpan {
+	trace.mu.Lock()
+	defer trace.mu.Unlock()
+	trace.origin = time.Time{}
+	return trace.phases
 }
 
 // The driver runs one timed arm per process. The campaign interleaves revisions
@@ -148,7 +191,20 @@ func runCheckpointComparison(t *testing.T, seed string, keyCount, keyBytes int, 
 
 	dir := filepath.Join(t.TempDir(), "db")
 	measurementCloneClosed(t, seed, dir)
-	db, err := tarp.OpenExisting(t.Context(), dir, opts)
+	var db *tarp.DB
+	var phaseTrace *checkpointComparisonTrace
+	if os.Getenv("TARP_CHECKPOINT_TRACE_OVERLAP") == "1" {
+		if trial.Index != "btree" || trial.Arm != "source" || keyCount != (768<<20)/checkpointComparisonValueBytes {
+			t.Fatal("overlap trace requires the B+tree source-order pressure arm")
+		}
+		if openCheckpointComparisonTrace == nil {
+			t.Fatal("overlap trace requires the instrumented baseline")
+		}
+		phaseTrace = &checkpointComparisonTrace{}
+		db, err = openCheckpointComparisonTrace(dir, opts, phaseTrace)
+	} else {
+		db, err = tarp.OpenExisting(t.Context(), dir, opts)
+	}
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -180,6 +236,9 @@ func runCheckpointComparison(t *testing.T, seed string, keyCount, keyBytes int, 
 	readBefore := checkpointComparisonReadBytes(t)
 	origin := time.Now()
 	for epoch := range checkpointComparisonEpochs {
+		if phaseTrace != nil {
+			phaseTrace.begin(epoch+1, origin)
+		}
 		done := make(chan checkpointInterval, 1)
 		if trial.Arm != "foreground" {
 			started := make(chan struct{})
@@ -227,9 +286,17 @@ func runCheckpointComparison(t *testing.T, seed string, keyCount, keyBytes int, 
 				trial.OverlapSlots = append(trial.OverlapSlots, len(trial.PutNS))
 			}
 			trial.PutNS = append(trial.PutNS, call.end.Sub(call.begin).Nanoseconds())
+			if phaseTrace != nil {
+				trial.PutSpans = append(trial.PutSpans, checkpointComparisonSpan{
+					Epoch: epoch + 1, StartNS: call.begin.Sub(origin).Nanoseconds(), EndNS: call.end.Sub(origin).Nanoseconds(),
+				})
+			}
 		}
 	}
 	trial.ElapsedNS = time.Since(origin).Nanoseconds()
+	if phaseTrace != nil {
+		trial.CheckpointPhases = phaseTrace.finish()
+	}
 	trial.ProcessReadBytes = checkpointComparisonReadBytes(t) - readBefore
 	after := checkpointComparisonMemory(t)
 	trial.CacheFileBefore, trial.CacheFileAfter = before["file"], after["file"]

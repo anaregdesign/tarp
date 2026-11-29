@@ -10,6 +10,48 @@ def percentile99(values):
     return sorted(values)[(len(values) * 99 + 99) // 100 - 1]
 
 
+def phase_overlap(directory, rows, revision):
+    if sorted(row["updates"] for row in rows) != ["first", "spread"]:
+        raise SystemExit("expected exactly one overlap trace per update pattern")
+    expected = ("copy.source.scan", "copy.source.replay_finish", "copy.source.verify_moves")
+    summaries = []
+    print("updates\tepoch\tphase\tphase ms\tPut overlap ms\tPut calls touched\tafter last Put ms")
+    for row in rows:
+        if (row["revision"], row["index"], row["arm"], row["round"]) != (revision, "btree", "source", 1):
+            raise SystemExit("expected a single traced baseline B+tree source arm per pattern")
+        if row["memory_limit_bytes"] != 512 << 20 or row["selected_data_bytes"] <= row["memory_limit_bytes"]:
+            raise SystemExit("trace fixture did not exceed the enforced cgroup limit")
+        puts, phases = row["put_spans"], row["checkpoint_phases"]
+        if len(puts) != 1024 or [p["end_ns"] - p["start_ns"] for p in puts] != row["put_ns"]:
+            raise SystemExit("missing or inconsistent raw serial Put spans")
+        if any(left["end_ns"] > right["start_ns"] for left, right in zip(puts, puts[1:])):
+            raise SystemExit("foreground calls must be serial")
+        for epoch in (1, 2):
+            epoch_puts = [put for put in puts if put["epoch"] == epoch]
+            epoch_phases = [phase for phase in phases if phase["epoch"] == epoch]
+            if len(epoch_puts) != 512 or any(sum(p["phase"] == name for p in epoch_phases) != 1 for name in expected):
+                raise SystemExit("missing or duplicate timed checkpoint phase")
+            for phase in epoch_phases:
+                start, end = phase["start_ns"], phase["end_ns"]
+                if not 0 <= start <= end <= row["elapsed_ns"]:
+                    raise SystemExit("checkpoint phase falls outside the trial")
+                intersections = [
+                    max(0, min(end, put["end_ns"]) - max(start, put["start_ns"]))
+                    for put in epoch_puts
+                ]
+                overlap = sum(intersections)
+                calls = sum(span > 0 for span in intersections)
+                after = max(0, end - max(start, epoch_puts[-1]["end_ns"]))
+                summaries.append(dict(
+                    phase, updates=row["updates"], duration_ns=end - start,
+                    put_overlap_ns=overlap, put_calls_touched=calls, after_last_put_ns=after,
+                ))
+                print(f"{row['updates']}\t{epoch}\t{phase['phase']}\t{(end - start) / 1e6:.3f}\t"
+                      f"{overlap / 1e6:.3f}\t{calls}\t{after / 1e6:.3f}")
+    (directory / "results.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows))
+    (directory / "phase-overlap.jsonl").write_text("".join(json.dumps(row) + "\n" for row in summaries))
+
+
 def main():
     directory, profile, base, candidate = sys.argv[1:]
     directory = Path(directory)
@@ -19,6 +61,9 @@ def main():
         for line in (directory / "test.log").read_text().splitlines()
         if line.startswith(prefix)
     ]
+    if profile == "overlap":
+        phase_overlap(directory, rows, candidate)
+        return
     by_trial = {
         (row["revision"], row["index"], row["updates"], row["round"], row["arm"]): row
         for row in rows

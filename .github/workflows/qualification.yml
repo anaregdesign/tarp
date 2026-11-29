@@ -35,10 +35,10 @@ on:
         default: candidate
         options: [candidate, candidate-fixed]
       checkpoint-compare-profile:
-        description: Select the bounded checkpoint pilot or the larger-than-cache comparison
+        description: Select the pilot, larger-than-cache comparison or phase overlap diagnostic
         type: choice
         default: pilot
-        options: [pilot, pressure]
+        options: [pilot, pressure, overlap]
       group:
         description: Select a bounded group; complete all catalog exceeds the 192-case execution limit
         required: true
@@ -131,6 +131,7 @@ jobs:
       - name: Compare manual checkpoint foreground latency
         env:
           CHECKPOINT_COMPARE_PROFILE: ${{ inputs.checkpoint-compare-profile }}
+          CHECKPOINT_COMPARE_IMAGE_DIGEST: ${{ inputs.measurement-digest }}
         run: bash benchmark/scripts/container-checkpoint-compare.sh "$RUNNER_TEMP/checkpoint-compare" "$CHECKPOINT_COMPARE_PROFILE"
       - name: Retain comparison evidence
         if: always()

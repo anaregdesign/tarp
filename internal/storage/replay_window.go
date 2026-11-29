@@ -4,8 +4,6 @@ import (
 	"container/heap"
 	"context"
 	"errors"
-	"fmt"
-	"iter"
 
 	"github.com/anaregdesign/tarp/internal/format"
 	"github.com/anaregdesign/tarp/internal/index"
@@ -247,45 +245,6 @@ func (b *replayBuilder) finishWith(measure func(string, index.Address) error) er
 		return measureErr == nil
 	})
 	return errors.Join(replayWorkError(err), measureErr)
-}
-
-// compareSortedView verifies a pinned index against all independently reduced
-// winners without assembling another B+tree. Both streams use encoded-key order.
-func (b *replayBuilder) compareSortedView(live index.View, observe func(string, index.Address) error) error {
-	var rangeErr error
-	next, stop := iter.Pull2(func(yield func(string, index.Address) bool) {
-		rangeErr = live.Range("", "", yield)
-	})
-	defer stop()
-
-	var compareErr error
-	err := b.sort.reduce(b.pruned, func(key string, addr index.Address) error {
-		actualKey, actualAddr, ok := next()
-		switch {
-		case rangeErr != nil:
-			compareErr = &SourceError{Err: rangeErr}
-		case !ok || key != actualKey || addr != actualAddr:
-			compareErr = fmt.Errorf("%w: checkpoint index disagrees with replay", ErrCorrupt)
-		}
-		if compareErr != nil {
-			return compareErr
-		}
-		return observe(key, addr)
-	})
-	if compareErr != nil {
-		return compareErr
-	}
-	if err != nil {
-		return replayWorkError(err)
-	}
-	_, _, extra := next()
-	if rangeErr != nil {
-		return &SourceError{Err: rangeErr}
-	}
-	if extra {
-		return fmt.Errorf("%w: checkpoint index contains an extra key", ErrCorrupt)
-	}
-	return nil
 }
 
 func (b *replayBuilder) abort() {

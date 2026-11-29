@@ -135,20 +135,17 @@ func (c *DataCheckpoint) Entries() []format.CatalogEntry { return c.entries }
 // Whole unchanged snapshots keep their addresses; moves contains only copies.
 // Only reserve takes the writer gate.
 func (c *DataCheckpoint) Copy(ctx context.Context, history index.Backend, live index.View, moves *Relocations, reserve func() (*DataSegment, error)) error {
-	replay := newReplayBuilder(ctx, history, c.capture.Catalog.PrunedThroughSequence)
-	defer replay.abort()
-	var winnerCount int64
 	err := c.writeSnapshotLayout(ctx, moves, reserve, false, func(emit func(string, Location) (io.Writer, error), reuse reuseSnapshot) error {
-		if err := c.replayLive(ctx, &replay, live, emit, reuse); err != nil {
-			return err
-		}
-		var err error
-		winnerCount, err = c.verifyReplay(ctx, &replay, live)
-		return err
+		return c.replayLive(ctx, history, live, emit, reuse)
 	})
 	if err != nil {
 		return err
 	}
+	fs := c.store.IO
+	verifyStarted := fs.CheckpointTime()
+	defer func() {
+		fs.ReportCheckpointPhase("copy.source.verify_moves", verifyStarted, fs.CheckpointTime())
+	}()
 	// Verify the complete set against independently replayed DATA before the
 	// new checkpoint is allowed to replace its sources. An inconsistent derived
 	// index must never suppress the only surviving authoritative copy of a Put.
@@ -156,26 +153,17 @@ func (c *DataCheckpoint) Copy(ctx context.Context, history index.Backend, live i
 	for _, kept := range c.reused {
 		recordCount += kept
 	}
-	if recordCount != winnerCount {
+	if recordCount != int64(history.Count()) {
 		return fmt.Errorf("%w: checkpoint index live count disagrees with replay", ErrCorrupt)
 	}
-	// After the sorted comparison, the pinned view describes precisely the
-	// independent winners. Still decode and check the spool before publication.
-	var winner index.KeyLookup = live
-	if replay.sort == nil {
-		tx := history.Begin()
-		defer tx.Abort()
-		winner = tx
-	}
+	tx := history.Begin()
+	defer tx.Abort()
 	return moves.Each(func(key string, old, _ Location) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		loc, exists, err := winner.Lookup(key)
+		loc, exists, err := tx.Lookup(key)
 		if err != nil {
-			if replay.sort != nil {
-				return &SourceError{Err: err}
-			}
 			return &IndexWorkError{Err: err}
 		}
 		if !exists || loc != old.Address() {
@@ -183,41 +171,6 @@ func (c *DataCheckpoint) Copy(ctx context.Context, history index.Backend, live i
 		}
 		return nil
 	})
-}
-
-// verifyReplay counts independent winners and proves that every original record
-// in a carried file remains a winner.
-func (c *DataCheckpoint) verifyReplay(ctx context.Context, replay *replayBuilder, live index.View) (int64, error) {
-	if replay.sort == nil && len(c.reused) == 0 {
-		if err := replay.finish(); err != nil {
-			return 0, err
-		}
-		return int64(replay.backend.Count()), ctx.Err()
-	}
-	kept := make(map[uint64]int64, len(c.reused))
-	var count int64
-	observe := func(_ string, addr index.Address) error {
-		count++
-		if _, ok := c.reused[addr.FileID]; ok {
-			kept[addr.FileID]++
-		}
-		return ctx.Err()
-	}
-	var err error
-	if replay.sort != nil {
-		err = replay.compareSortedView(live, observe)
-	} else {
-		err = replay.finishWith(observe)
-	}
-	if err != nil {
-		return 0, err
-	}
-	for id, recordCount := range c.reused {
-		if kept[id] != recordCount {
-			return 0, fmt.Errorf("%w: snapshot %d winners disagree with replay", ErrCorrupt, id)
-		}
-	}
-	return count, ctx.Err()
 }
 
 // writeSnapshot owns private outputs through the complete source scan. Both
