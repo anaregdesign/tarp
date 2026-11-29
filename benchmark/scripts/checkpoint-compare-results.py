@@ -11,7 +11,7 @@ def percentile99(values):
 
 
 def main():
-    directory, profile, base, candidate = sys.argv[1:]
+    directory, profile, index, update, base, candidate = sys.argv[1:]
     directory = Path(directory)
     prefix = "CHECKPOINT_COMPARISON "
     rows = [
@@ -23,11 +23,9 @@ def main():
         (row["revision"], row["index"], row["updates"], row["round"], row["arm"]): row
         for row in rows
     }
-    indexes = ("btree",) if profile == "pilot" else ("btree", "memory")
-    updates = ("first",) if profile == "pilot" else ("first", "spread")
     rounds = range(1, 2 if profile == "pilot" else 4)
     arms = ("foreground", "source", "ordered")
-    keys = set(itertools.product((base, candidate), indexes, updates, rounds, arms))
+    keys = set(itertools.product((base, candidate), (index,), (update,), rounds, arms))
     if set(by_trial) != keys or len(rows) != len(keys):
         raise SystemExit("missing or duplicate checkpoint comparison trials")
     states = {
@@ -47,7 +45,7 @@ def main():
     )
     print("\t".join(header))
     pairs = []
-    for index, update, arm in itertools.product(indexes, updates, arms[1:]):
+    for arm in arms[1:]:
         ratios = {base: [], candidate: []}
         for revision, round_number in itertools.product((base, candidate), rounds):
             foreground = by_trial[revision, index, update, round_number, "foreground"]

@@ -122,6 +122,10 @@ jobs:
     if: inputs.mode == 'checkpoint-compare' && inputs.confirmation == 'disposable-vm-only'
     runs-on: ubuntu-24.04
     timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(inputs.checkpoint-compare-profile == 'pressure' && '[{"index":"btree","updates":"first"},{"index":"btree","updates":"spread"},{"index":"memory","updates":"first"},{"index":"memory","updates":"spread"}]' || '[{"index":"btree","updates":"first"}]') }}
     steps:
       - name: Check out the comparison candidate
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -131,11 +135,15 @@ jobs:
       - name: Compare manual checkpoint foreground latency
         env:
           CHECKPOINT_COMPARE_PROFILE: ${{ inputs.checkpoint-compare-profile }}
-        run: bash benchmark/scripts/container-checkpoint-compare.sh "$RUNNER_TEMP/checkpoint-compare" "$CHECKPOINT_COMPARE_PROFILE"
+          CHECKPOINT_COMPARE_INDEX: ${{ matrix.index }}
+          CHECKPOINT_COMPARE_UPDATES: ${{ matrix.updates }}
+        run: |
+          bash benchmark/scripts/container-checkpoint-compare.sh "$RUNNER_TEMP/checkpoint-compare" \
+            "$CHECKPOINT_COMPARE_PROFILE" "$CHECKPOINT_COMPARE_INDEX" "$CHECKPOINT_COMPARE_UPDATES"
       - name: Retain comparison evidence
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: checkpoint-compare-${{ inputs.checkpoint-compare-profile }}-${{ github.run_id }}
+          name: checkpoint-compare-${{ inputs.checkpoint-compare-profile }}-${{ matrix.index }}-${{ matrix.updates }}-${{ github.run_id }}
           path: ${{ runner.temp }}/checkpoint-compare/
           if-no-files-found: error

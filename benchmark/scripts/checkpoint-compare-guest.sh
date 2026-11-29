@@ -9,7 +9,7 @@ test "$(cat /sys/fs/cgroup/memory.max)" = 536870912
 test "$(cat /sys/fs/cgroup/memory.swap.max)" = 0
 cp /sys/fs/cgroup/memory.events /out/memory-events-before.txt
 {
-    echo "base=$CHECKPOINT_BASE candidate=$CHECKPOINT_CANDIDATE image=$CHECKPOINT_IMAGE profile=$CHECKPOINT_PROFILE"
+    echo "base=$CHECKPOINT_BASE candidate=$CHECKPOINT_CANDIDATE image=$CHECKPOINT_IMAGE profile=$CHECKPOINT_PROFILE index=$TARP_CHECKPOINT_INDEX updates=$TARP_CHECKPOINT_UPDATES"
     echo "GOMAXPROCS=$GOMAXPROCS GOMEMLIMIT=$GOMEMLIMIT"
     go version
     uname -smr
@@ -27,13 +27,9 @@ for revision in base candidate; do
 done
 cd /data
 rounds=3
-indexes=(btree memory)
-updates=(first spread)
 export TARP_CHECKPOINT_MIB=768
 if [[ $CHECKPOINT_PROFILE == pilot ]]; then
     rounds=1
-    indexes=(btree)
-    updates=(first)
     export TARP_CHECKPOINT_MIB=320
 fi
 TARP_CHECKPOINT_STEP=seed ./base.test -test.v -test.count=1 -test.timeout=5m -test.run '^TestCheckpointComparison$'
@@ -41,22 +37,18 @@ find "$TARP_CHECKPOINT_SEED" -maxdepth 1 -type f -print0 | sort -z | xargs -0 sh
 export TARP_CHECKPOINT_STEP=measure
 arms=(foreground source ordered)
 revisions=(base candidate)
-export TARP_CHECKPOINT_ROUND TARP_CHECKPOINT_INDEX TARP_CHECKPOINT_UPDATES TARP_CHECKPOINT_ARM TARP_CHECKPOINT_REVISION
+export TARP_CHECKPOINT_ROUND TARP_CHECKPOINT_ARM TARP_CHECKPOINT_REVISION
 for ((round=0; round<rounds; round++)); do
     TARP_CHECKPOINT_ROUND=$((round + 1))
-    for TARP_CHECKPOINT_INDEX in "${indexes[@]}"; do
-        for TARP_CHECKPOINT_UPDATES in "${updates[@]}"; do
-            for ((position=0; position<3; position++)); do
-                TARP_CHECKPOINT_ARM=${arms[$(((position + round) % 3))]}
-                for ((side=0; side<2; side++)); do
-                    revision=${revisions[$(((side + round + position) % 2))]}
-                    TARP_CHECKPOINT_REVISION=$CHECKPOINT_BASE
-                    if [[ $revision == candidate ]]; then
-                        TARP_CHECKPOINT_REVISION=$CHECKPOINT_CANDIDATE
-                    fi
-                    "./$revision.test" -test.v -test.count=1 -test.timeout=3m -test.run '^TestCheckpointComparison$'
-                done
-            done
+    for ((position=0; position<3; position++)); do
+        TARP_CHECKPOINT_ARM=${arms[$(((position + round) % 3))]}
+        for ((side=0; side<2; side++)); do
+            revision=${revisions[$(((side + round + position) % 2))]}
+            TARP_CHECKPOINT_REVISION=$CHECKPOINT_BASE
+            if [[ $revision == candidate ]]; then
+                TARP_CHECKPOINT_REVISION=$CHECKPOINT_CANDIDATE
+            fi
+            "./$revision.test" -test.v -test.count=1 -test.timeout=3m -test.run '^TestCheckpointComparison$'
         done
     done
 done

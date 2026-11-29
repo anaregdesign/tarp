@@ -2,11 +2,13 @@
 # Run paired revision/foreground controls with one Go image and one Linux volume.
 set -euo pipefail
 
-out=${1:?usage: container-checkpoint-compare.sh RESULTS_DIRECTORY PROFILE}
+out=${1:?usage: container-checkpoint-compare.sh RESULTS_DIRECTORY PROFILE INDEX UPDATES}
 profile=${2:?missing checkpoint comparison profile}
-case "$profile" in
-    pilot|pressure) ;;
-    *) echo "unknown checkpoint comparison profile: $profile" >&2; exit 2 ;;
+index=${3:?missing checkpoint comparison index}
+updates=${4:?missing checkpoint comparison update pattern}
+case "$profile/$index/$updates" in
+    pilot/btree/first|pressure/btree/first|pressure/btree/spread|pressure/memory/first|pressure/memory/spread) ;;
+    *) echo "unknown checkpoint comparison case: $profile/$index/$updates" >&2; exit 2 ;;
 esac
 root=$(git rev-parse --show-toplevel)
 base=483b40ed3a1847ae29c6adfcea2b6093259e2776
@@ -42,7 +44,8 @@ docker run --rm --pull=never --platform "$platform" --cpus 2 --cpuset-cpus "$cpu
     --mount type=volume,dst=/data --workdir /data \
     -e CGO_ENABLED=0 -e GOTOOLCHAIN=local -e GOWORK=off -e GOPROXY=off -e GOMAXPROCS=2 -e GOMEMLIMIT=320MiB \
     -e "CHECKPOINT_BASE=$base" -e "CHECKPOINT_CANDIDATE=$candidate" -e "CHECKPOINT_PROFILE=$profile" \
+    -e "TARP_CHECKPOINT_INDEX=$index" -e "TARP_CHECKPOINT_UPDATES=$updates" \
     -e "CHECKPOINT_IMAGE=$image" -e "CHECKPOINT_GO=$version" \
     "$image" bash /candidate/benchmark/scripts/checkpoint-compare-guest.sh 2>&1 | tee "$out/test.log"
 
-python3 "$scratch/candidate/benchmark/scripts/checkpoint-compare-results.py" "$out" "$profile" "$base" "$candidate" | tee "$out/summary.txt"
+python3 "$scratch/candidate/benchmark/scripts/checkpoint-compare-results.py" "$out" "$profile" "$index" "$updates" "$base" "$candidate" | tee "$out/summary.txt"
