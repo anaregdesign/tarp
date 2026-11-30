@@ -17,6 +17,7 @@ import (
 	"strings"
 	"sync/atomic"
 
+	"github.com/anaregdesign/tarp/internal/commitstats"
 	"github.com/anaregdesign/tarp/internal/entrysize"
 	"github.com/anaregdesign/tarp/internal/format"
 	"github.com/anaregdesign/tarp/internal/index"
@@ -645,11 +646,11 @@ func (s *Store) checkSequence(count int) error {
 }
 
 func (s *Store) Append(kind uint8, key, value []byte, healthy func() error) (Location, error) {
-	return s.AppendPrepared(kind, key, value, healthy, nil)
+	return s.AppendPrepared(kind, key, value, healthy, nil, nil)
 }
 
 // AppendPrepared supplies the final record location before the first DATA write.
-func (s *Store) AppendPrepared(kind uint8, key, value []byte, healthy func() error, prepare func(Location) error) (Location, error) {
+func (s *Store) AppendPrepared(kind uint8, key, value []byte, healthy func() error, prepare func(Location) error, attempt *commitstats.Attempt) (Location, error) {
 	if err := s.checkSequence(1); err != nil {
 		return Location{}, err
 	}
@@ -667,7 +668,7 @@ func (s *Store) AppendPrepared(kind uint8, key, value []byte, healthy func() err
 			return prepare(Location{Segment: f, RecordOffset: off, RecordBytes: int64(len(b)), ValueBytes: int64(len(value)), Sequence: sequence})
 		}
 	}
-	segment, offset, err := s.appendRecords(data, sequence, healthy)
+	segment, offset, err := s.appendRecords(data, sequence, healthy, attempt)
 	if err != nil {
 		return Location{}, err
 	}
@@ -677,31 +678,31 @@ func (s *Store) AppendPrepared(kind uint8, key, value []byte, healthy func() err
 // AppendBatch publishes all records at one frontier. The caller validates the
 // entries and their combined size against a single segment before admission.
 func (s *Store) AppendBatch(kind uint8, entries []Entry, healthy func() error) ([]Location, error) {
-	return s.AppendBatchPrepared(kind, entries, healthy, nil)
+	return s.AppendBatchPrepared(kind, entries, healthy, nil, nil)
 }
 
 // AppendBatchPrepared stages index changes at the same locations used by the append.
-func (s *Store) AppendBatchPrepared(kind uint8, entries []Entry, healthy func() error, prepare func(int, Location) error) ([]Location, error) {
+func (s *Store) AppendBatchPrepared(kind uint8, entries []Entry, healthy func() error, prepare func(int, Location) error, attempt *commitstats.Attempt) ([]Location, error) {
 	return s.appendBatchRecords(len(entries), func(i int) MixedEntry {
 		entry := entries[i]
 		return MixedEntry{Kind: kind, Key: entry.Key, Value: entry.Value}
-	}, healthy, prepare)
+	}, healthy, prepare, attempt)
 }
 
 // AppendMixedBatchPrepared stages index changes at the locations used by a mixed append.
-func (s *Store) AppendMixedBatchPrepared(entries []MixedEntry, healthy func() error, prepare func(int, Location) error) ([]Location, error) {
+func (s *Store) AppendMixedBatchPrepared(entries []MixedEntry, healthy func() error, prepare func(int, Location) error, attempt *commitstats.Attempt) ([]Location, error) {
 	return s.appendBatchRecords(len(entries), func(i int) MixedEntry {
 		entry := entries[i]
 		if entry.Kind == format.Delete {
 			entry.Value = nil
 		}
 		return entry
-	}, healthy, prepare)
+	}, healthy, prepare, attempt)
 }
 
 // Resolve each validated record on demand so homogeneous and mixed batches use
 // the same encoding and publication path without copying the input slice.
-func (s *Store) appendBatchRecords(count int, recordAt func(int) MixedEntry, healthy func() error, prepare func(int, Location) error) ([]Location, error) {
+func (s *Store) appendBatchRecords(count int, recordAt func(int) MixedEntry, healthy func() error, prepare func(int, Location) error, attempt *commitstats.Attempt) ([]Location, error) {
 	if count == 0 {
 		return nil, nil
 	}
@@ -744,7 +745,7 @@ func (s *Store) appendBatchRecords(count int, recordAt func(int) MixedEntry, hea
 			return nil
 		}
 	}
-	segment, offset, err := s.appendRecords(data, locations[len(locations)-1].Sequence, healthy)
+	segment, offset, err := s.appendRecords(data, locations[len(locations)-1].Sequence, healthy, attempt)
 	if err != nil {
 		return nil, err
 	}
@@ -767,28 +768,35 @@ type appendData struct {
 	writeAt func(*os.File, int64, hash.Hash) error
 }
 
-func (s *Store) appendRecords(data appendData, lastSequence uint64, healthy func() error) (*DataSegment, int64, error) {
+func (s *Store) appendRecords(data appendData, lastSequence uint64, healthy func() error, attempt *commitstats.Attempt) (*DataSegment, int64, error) {
+	defer attempt.Stop()
 	offset := s.Current.ActiveCommittedEndOffset
 	if offset > format.SegmentHeaderBytes && offset > s.Config.TargetSegmentBytes-data.size {
+		attempt.SetPath(commitstats.RotationPath)
+		attempt.Begin(commitstats.Rotation)
 		if err := s.rotate(data, lastSequence, healthy); err != nil {
 			return nil, 0, err
 		}
 		return s.Segments[s.Current.ActiveID], format.SegmentHeaderBytes, nil
 	}
+	attempt.SetPath(commitstats.AppendPath)
 	if data.prepare != nil {
 		if err := data.prepare(s.Segments[s.Current.ActiveID], offset); err != nil {
 			return nil, 0, err
 		}
 	}
+	attempt.Begin(commitstats.DataAppend)
 	if err := data.writeAt(s.active, offset, s.Segments[s.Current.ActiveID].activeDigest); err != nil {
 		return nil, 0, fault("data.write", publication.NotApplied, true, err)
 	}
+	attempt.Begin(commitstats.DataSync)
 	if err := s.IO.Sync(s.active, "data.sync"); err != nil {
 		return nil, 0, fault("data.sync", publication.NotApplied, true, err)
 	}
 	if err := healthy(); err != nil {
 		return nil, 0, fault("commit.health", publication.NotApplied, true, err)
 	}
+	attempt.Begin(commitstats.CurrentPublication)
 	candidate := s.Current
 	candidate.PublicationGeneration++
 	candidate.LastUserSequence, candidate.ActiveCommittedEndOffset = lastSequence, offset+data.size

@@ -7,6 +7,7 @@ import (
 	"math"
 	"math/bits"
 
+	"github.com/anaregdesign/tarp/internal/commitstats"
 	"github.com/anaregdesign/tarp/internal/entrysize"
 	"github.com/anaregdesign/tarp/internal/format"
 	"github.com/anaregdesign/tarp/internal/storage"
@@ -146,20 +147,26 @@ func deleteKeySlot(slots []uint16, records []storage.Entry, key []byte) int {
 }
 
 // Commit admits a typed call after all application codec calls have returned.
-func (b PreparedBatch) Commit() error {
+func (b PreparedBatch) Commit() (result error) {
 	if err := b.db.admit(); err != nil {
 		return err
 	}
 	defer b.db.done()
-	return b.apply()
+	var timing commitstats.Attempt
+	attempt := b.db.startCommit(&timing)
+	defer func() { b.db.finishCommit(attempt, result) }()
+	return b.apply(attempt)
 }
 
 // BatchPut commits all entries in input order. A repeated key retains its last value.
-func (db *DB) BatchPut(entries []Entry) error {
+func (db *DB) BatchPut(entries []Entry) (result error) {
 	if err := db.admit(); err != nil {
 		return err
 	}
 	defer db.done()
+	var timing commitstats.Attempt
+	attempt := db.startCommit(&timing)
+	defer func() { db.finishCommit(attempt, result) }()
 	batch, err := db.PreparePuts(len(entries), func(i int) (Entry, error) {
 		entry := entries[i]
 		return entry, CheckBatchKey("BatchPut", i, entry.Key)
@@ -167,32 +174,36 @@ func (db *DB) BatchPut(entries []Entry) error {
 	if err != nil {
 		return err
 	}
-	return batch.apply()
+	return batch.apply(attempt)
 }
 
 // BatchDelete requires every distinct key to exist before appending any records.
-func (db *DB) BatchDelete(keys [][]byte) error {
+func (db *DB) BatchDelete(keys [][]byte) (result error) {
 	if err := db.admit(); err != nil {
 		return err
 	}
 	defer db.done()
+	var timing commitstats.Attempt
+	attempt := db.startCommit(&timing)
+	defer func() { db.finishCommit(attempt, result) }()
 	batch, err := db.PrepareDeletes(len(keys), func(i int) ([]byte, error) {
 		return keys[i], CheckBatchKey("BatchDelete", i, keys[i])
 	})
 	if err != nil {
 		return err
 	}
-	return batch.apply()
+	return batch.apply(attempt)
 }
 
-func (b PreparedBatch) apply() error {
+func (b PreparedBatch) apply(attempt *commitstats.Attempt) error {
 	db, kind, records := b.db, b.kind, b.records
 	if len(records) == 0 {
 		return nil
 	}
-	previousActive := db.lockMutation()
+	previousActive := db.lockMutation(attempt)
 	invalidatedSealed := false
 	defer func() { db.unlockMutation(previousActive, invalidatedSealed) }()
+	defer attempt.Stop()
 	if err := db.health(); err != nil {
 		return err
 	}
@@ -229,11 +240,13 @@ func (b PreparedBatch) apply() error {
 	if err := db.checkWriteReserve(op, b.bytes); err != nil {
 		return err
 	}
-	locations, err := db.store.AppendBatchPrepared(kind, records, db.health, prepare)
+	locations, err := db.store.AppendBatchPrepared(kind, records, db.health, prepare, attempt)
 	if err != nil {
 		db.storageFailure(err)
 		return operationError(op, "commit", err)
 	}
+	attempt.SetOutcome(commitstats.Committed)
+	attempt.Begin(commitstats.MemoryPublication)
 
 	for i, record := range records {
 		db.copyPutValue(kind, &owned[i], record.Value)

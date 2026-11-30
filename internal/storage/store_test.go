@@ -391,7 +391,7 @@ func TestRejectedRotatingPreparationKeepsIdentityForRetry(t *testing.T) {
 	_, err = s.AppendPrepared(format.Put, []byte("after"), value, healthy, func(loc Location) error {
 		candidate = loc.Segment.ID
 		return rejected
-	})
+	}, nil)
 	if !errors.Is(err, rejected) || s.Current != before || s.nextID != lastID || len(s.Segments) != files {
 		t.Fatalf("rejected rotation: error %v, frontier %+v, last ID %d (was %d), files %d (was %d)", err, s.Current, s.nextID, lastID, len(s.Segments), files)
 	}

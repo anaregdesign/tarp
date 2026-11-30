@@ -45,6 +45,7 @@ type Options struct {
 	// MaxBatchGetValueBytes limits encoded value bytes returned by one BatchGet.
 	// Each occurrence of a found key counts. Zero selects 64 MiB.
 	MaxBatchGetValueBytes int64
+	CommitTelemetry       bool
 }
 
 // RestoreLimits bounds the logical value cache charge and encoded size of each live

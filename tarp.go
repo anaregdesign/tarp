@@ -65,6 +65,8 @@ type Options struct {
 	// result, including duplicates. Missing keys and empty values cost zero.
 	// It excludes result metadata and allocations by application codecs. Zero selects 64 MiB.
 	MaxBatchGetValueBytes int64
+	// CommitTelemetry collects bounded foreground commit phase timings for CommitStats.
+	CommitTelemetry bool
 }
 
 // RestoreLimits returns the limits used to verify live records for restore.

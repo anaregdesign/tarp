@@ -12,6 +12,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/anaregdesign/tarp/internal/commitstats"
 	"github.com/anaregdesign/tarp/internal/entrysize"
 	"github.com/anaregdesign/tarp/internal/format"
 	"github.com/anaregdesign/tarp/internal/platform"
@@ -36,6 +37,14 @@ func (db *DB) ApplyStaged(ctx context.Context, mutations iter.Seq2[MixedOp, erro
 		return err
 	}
 	defer db.done()
+	var attempt *commitstats.Attempt
+	if db.commitStats != nil {
+		// The input iterator can retain its callback. Allocate timing state
+		// only for a handle that enabled telemetry.
+		attempt = db.startCommit(new(commitstats.Attempt))
+		attempt.SetPath(commitstats.StagedPath)
+		defer func() { db.finishCommit(attempt, result) }()
+	}
 	if mutations == nil {
 		return nil
 	}
@@ -55,13 +64,13 @@ func (db *DB) ApplyStaged(ctx context.Context, mutations iter.Seq2[MixedOp, erro
 			result = stagedCleanup(result, input.committed, err)
 		}
 	}()
-	if err := db.prepareStagedInput(ctx, input, mutations); err != nil {
+	if err := db.prepareStagedInput(ctx, input, mutations, attempt); err != nil {
 		return &OpError{Operation: stagedApplyOp, Phase: "input", Outcome: NotApplied, Err: publicCause(err)}
 	}
 	if input.count == 0 {
 		return nil
 	}
-	return db.commitStagedInput(ctx, input)
+	return db.commitStagedInput(ctx, input, attempt)
 }
 
 type stagedInput struct {
@@ -71,7 +80,7 @@ type stagedInput struct {
 	committed bool
 }
 
-func (db *DB) prepareStagedInput(ctx context.Context, input *stagedInput, mutations iter.Seq2[MixedOp, error]) error {
+func (db *DB) prepareStagedInput(ctx context.Context, input *stagedInput, mutations iter.Seq2[MixedOp, error], attempt *commitstats.Attempt) error {
 	var previous []byte
 	var writer *bufio.Writer
 	var allowance uint64
@@ -104,7 +113,7 @@ func (db *DB) prepareStagedInput(ctx context.Context, input *stagedInput, mutati
 			return &BatchLimitError{Kind: BatchRecordBytesLimit, Index: position, Actual: input.bytes + recordBytes, Limit: MaxStagedApplyBytes}
 		}
 		if writer == nil {
-			allowance, err = db.stagedScratchAllowance()
+			allowance, err = db.stagedScratchAllowance(attempt)
 			if err != nil {
 				return err
 			}
@@ -144,12 +153,14 @@ func (db *DB) prepareStagedInput(ctx context.Context, input *stagedInput, mutati
 	return nil
 }
 
-func (db *DB) stagedScratchAllowance() (uint64, error) {
+func (db *DB) stagedScratchAllowance(attempt *commitstats.Attempt) (uint64, error) {
 	available, err := platform.AvailableBytes(db.store.Dir)
 	if err != nil {
 		return 0, err
 	}
+	attempt.Begin(commitstats.WriterWait)
 	db.writer.Lock()
+	attempt.Begin(commitstats.Prepare)
 	db.state.Lock()
 	reserve := db.cleanerWriteReserve()
 	db.state.Unlock()
@@ -199,8 +210,8 @@ func (input *stagedInput) replay(ctx context.Context, maxRecord int64, visit fun
 	return nil
 }
 
-func (db *DB) commitStagedInput(ctx context.Context, input *stagedInput) (result error) {
-	previousActive := db.lockMutation()
+func (db *DB) commitStagedInput(ctx context.Context, input *stagedInput, attempt *commitstats.Attempt) (result error) {
+	previousActive := db.lockMutation(attempt)
 	defer func() { db.unlockMutation(previousActive, input.committed) }()
 	if err := errors.Join(ctx.Err(), db.health()); err != nil {
 		return operationError(stagedApplyOp, "admission", err)
@@ -224,9 +235,11 @@ func (db *DB) commitStagedInput(ctx context.Context, input *stagedInput) (result
 			tx.Abort()
 		}
 	}()
+	defer attempt.Stop()
 	stats := stagedWriteStats{segments: make(map[*storage.DataSegment]stagedSegmentStats)}
 	metadata := db.store.StagedCatalogBytes()
 	var outputAllowance uint64
+	attempt.Begin(commitstats.DataAppend)
 	if err := input.replay(ctx, db.opts.MaxRecordBytes, func(kind uint8, key, value []byte) error {
 		var old storage.Location
 		if kind == format.Delete {
@@ -254,7 +267,7 @@ func (db *DB) commitStagedInput(ctx context.Context, input *stagedInput) (result
 			return ErrNoSpace
 		}
 		outputAllowance -= charge
-		next, err := appendBatch.Append(kind, key, value)
+		next, err := appendBatch.Append(kind, key, value, attempt)
 		if err != nil {
 			if errors.Is(err, storage.ErrStagedAppendSegmentLimit) {
 				return errors.Join(ErrTooLarge, err)
@@ -276,6 +289,7 @@ func (db *DB) commitStagedInput(ctx context.Context, input *stagedInput) (result
 	if stats.records == 0 {
 		return nil
 	}
+	attempt.Begin(commitstats.Prepare)
 	// The input spool and candidate DATA already consume free space. Reserve
 	// metadata and foreground room against a fresh sample before publication.
 	db.cleaner.space.checked = time.Time{}
@@ -284,14 +298,19 @@ func (db *DB) commitStagedInput(ctx context.Context, input *stagedInput) (result
 	if err := db.checkWriteReserve(stagedApplyOp, metadata); err != nil {
 		return err
 	}
-	addedSegments, publishedErr := appendBatch.Publish(ctx, db.health)
+	addedSegments, publishedErr := appendBatch.Publish(ctx, db.health, attempt)
 	if publishedErr != nil {
 		fault := operationFault(publishedErr)
 		if fault == nil || fault.Outcome != Committed {
+			if fault != nil {
+				attempt.SetOutcome(commitOutcome(fault.Outcome))
+			}
 			db.storageFailure(publishedErr)
 			return operationError(stagedApplyOp, "publication", publishedErr)
 		}
 	}
+	attempt.SetOutcome(commitstats.Committed)
+	attempt.Begin(commitstats.MemoryPublication)
 	input.committed = true
 	db.indexGate.Lock()
 	defer db.indexGate.Unlock()

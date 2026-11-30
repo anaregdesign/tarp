@@ -41,7 +41,7 @@ func TestStagedAppendSelectsEverySegmentAtOneFrontier(t *testing.T) {
 				locations := make([]Location, 0, count)
 				for i := range count {
 					key := fmt.Sprintf("staged-%d", i)
-					loc, err := stage.Append(format.Put, []byte(key), value)
+					loc, err := stage.Append(format.Put, []byte(key), value, nil)
 					if err != nil {
 						t.Fatal(err)
 					}
@@ -55,7 +55,7 @@ func TestStagedAppendSelectsEverySegmentAtOneFrontier(t *testing.T) {
 				if !prior {
 					adjustment--
 				}
-				delta, err := stage.Publish(t.Context(), healthy)
+				delta, err := stage.Publish(t.Context(), healthy, nil)
 				if err != nil || delta != adjustment {
 					t.Fatalf("Publish got %d, %v; want %d", delta, err, adjustment)
 				}
@@ -129,12 +129,12 @@ func TestStagedAppendDiscardsPartialPrivateWrite(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer stage.Discard()
-	loc, err := stage.Append(format.Put, []byte("never-published"), nil)
+	loc, err := stage.Append(format.Put, []byte("never-published"), nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	candidate = loc.Segment.Path
-	delta, err := stage.Publish(t.Context(), healthy)
+	delta, err := stage.Publish(t.Context(), healthy, nil)
 	var failure *Fault
 	if delta != 0 || !errors.Is(err, syscall.ENOSPC) || !errors.As(err, &failure) || failure.Outcome != publication.NotApplied || failure.Unsafe {
 		t.Fatalf("failed stage returned %d, %v", delta, err)

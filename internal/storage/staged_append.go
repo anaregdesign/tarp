@@ -8,6 +8,7 @@ import (
 	"math"
 	"os"
 
+	"github.com/anaregdesign/tarp/internal/commitstats"
 	"github.com/anaregdesign/tarp/internal/entrysize"
 	"github.com/anaregdesign/tarp/internal/format"
 	"github.com/anaregdesign/tarp/internal/publication"
@@ -43,7 +44,7 @@ func (s *Store) BeginStagedAppend() (*StagedAppend, error) {
 
 // Append returns a location in a private file. Its segment is registered
 // with the Store only once Publish selects the new frontier.
-func (a *StagedAppend) Append(kind uint8, key, value []byte) (_ Location, result error) {
+func (a *StagedAppend) Append(kind uint8, key, value []byte, attempt *commitstats.Attempt) (_ Location, result error) {
 	if a.finished {
 		return Location{}, errors.New("storage: staged append is finished")
 	}
@@ -65,7 +66,7 @@ func (a *StagedAppend) Append(kind uint8, key, value []byte) (_ Location, result
 	}
 	size := int64(entrysize.RecordBytes(keyBytes, valueBytes))
 	if len(a.files) == 0 || a.files[len(a.files)-1].Size.Load() > target-size {
-		if err := a.roll(); err != nil {
+		if err := a.roll(attempt); err != nil {
 			return Location{}, err
 		}
 	}
@@ -83,12 +84,12 @@ func (a *StagedAppend) Append(kind uint8, key, value []byte) (_ Location, result
 	return Location{Segment: file, RecordOffset: offset, RecordBytes: size, ValueBytes: int64(valueBytes), Sequence: sequence}, nil
 }
 
-func (a *StagedAppend) roll() error {
+func (a *StagedAppend) roll(attempt *commitstats.Attempt) error {
 	if len(a.files) == MaxStagedAppendSegments {
 		return ErrStagedAppendSegmentLimit
 	}
 	if a.fd != nil {
-		if err := a.sync(); err != nil {
+		if err := a.sync(attempt); err != nil {
 			return err
 		}
 		if err := a.closeFile(); err != nil {
@@ -128,13 +129,16 @@ func stagedLogEntry(file *DataSegment, first, last uint64) format.CatalogEntry {
 		FirstSequence: first, LastSequence: last, DataFileDigest: [sha256.Size]byte(file.activeDigest.Sum(nil))}
 }
 
-func (a *StagedAppend) sync() error {
+func (a *StagedAppend) sync(attempt *commitstats.Attempt) error {
+	attempt.Begin(commitstats.DataAppend)
 	if err := a.buffer.Flush(); err != nil {
 		return fault("staged.data.write", publication.NotApplied, false, err)
 	}
+	attempt.Begin(commitstats.DataSync)
 	if err := a.store.IO.Sync(a.fd, "staged.data.sync"); err != nil {
 		return fault("staged.data.sync", publication.NotApplied, false, err)
 	}
+	attempt.Begin(commitstats.DataAppend)
 	return nil
 }
 
@@ -149,7 +153,7 @@ func (a *StagedAppend) closeFile() error {
 
 // Publish selects every staged record with a single CURRENT publication. It
 // returns the net selected DATA file count change for a known commit.
-func (a *StagedAppend) Publish(ctx context.Context, healthy func() error) (int, error) {
+func (a *StagedAppend) Publish(ctx context.Context, healthy func() error, attempt *commitstats.Attempt) (int, error) {
 	if a.finished {
 		return 0, errors.New("storage: staged append is finished")
 	}
@@ -167,9 +171,10 @@ func (a *StagedAppend) Publish(ctx context.Context, healthy func() error) (int, 
 	if s.Current != a.base {
 		return 0, errors.New("storage: frontier changed during staged append")
 	}
-	if err := a.sync(); err != nil {
+	if err := a.sync(attempt); err != nil {
 		return 0, err
 	}
+	attempt.Begin(commitstats.Prepare)
 	if err := errors.Join(ctx.Err(), healthy()); err != nil {
 		return 0, err
 	}
@@ -193,6 +198,7 @@ func (a *StagedAppend) Publish(ctx context.Context, healthy func() error) (int, 
 	candidate.ActiveCommittedEndOffset, candidate.LastUserSequence = active.Size.Load(), a.last
 	// The MANIFEST directory sync also makes all staged DATA names durable
 	// before the replacement CURRENT can select them.
+	attempt.Begin(commitstats.CurrentPublication)
 	err := s.publishStagedCatalogAppend(catalog, inserted, candidate)
 	if err != nil {
 		var failure *Fault

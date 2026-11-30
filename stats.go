@@ -1,6 +1,9 @@
 package tarp
 
-import "github.com/anaregdesign/tarp/internal/engine"
+import (
+	"github.com/anaregdesign/tarp/internal/commitstats"
+	"github.com/anaregdesign/tarp/internal/engine"
+)
 
 // ValueCacheStats reports the value LRU's effective budget and usage in logical bytes,
 // and cumulative hit, miss and capacity-eviction counts since Open.
@@ -56,4 +59,22 @@ func (db *DB) Stats() (s Stats) {
 // Stats returns statistics for the database owned by this typed handle.
 func (db *TypedDB[K, V]) Stats() Stats {
 	return db.core.Stats()
+}
+
+// CommitStats holds optional latency distributions since Open. See docs/stats.md.
+type CommitStats = commitstats.Stats
+
+// CommitPhaseStats describes one bounded phase, path, and outcome combination.
+type CommitPhaseStats = commitstats.PhaseStats
+
+// CommitStats returns a snapshot without file I/O or taking the writer gate.
+// Distributions reset at Open and the final values are available after Close.
+// Enable collection with [Options.CommitTelemetry].
+func (db *DB) CommitStats() CommitStats {
+	return (*engine.DB)(db).CommitStats()
+}
+
+// CommitStats returns the write-phase distributions for this typed handle's DB.
+func (db *TypedDB[K, V]) CommitStats() CommitStats {
+	return db.core.CommitStats()
 }
