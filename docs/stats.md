@@ -73,6 +73,46 @@ the selected disk state on the next Open. Each Open reconstructs storage
 gauges, starts with a cold cache and resets all counters. Close retains the
 final numeric snapshot for callers holding that DB handle.
 
+## Commit phase telemetry
+
+Set `Options.CommitTelemetry` when opening a DB and call `db.CommitStats()`
+once per scrape. `DB` and `TypedDB` return the same independent snapshot for
+the open handle. Counters reset on Open and remain readable after Close.
+Collection uses bounded memory and constant scrape work independent of the
+data size, with no file I/O or acquisition of the writer gate. Disabled
+telemetry returns a zero snapshot. Writes record their phases after leaving
+the writer gate.
+
+| Phase | Measured work |
+| --- | --- |
+| `writer_wait` | Wait to acquire the foreground writer gate. |
+| `prepare` | Engine input validation and staging outside the measured append and publication work. Typed codec work before engine admission is outside this phase. |
+| `data_append` | Encoding and appending DATA to the active segment. On the `staged` path, this includes reading the input spool and staging index changes while building private DATA. |
+| `data_sync` | Sync of the appended DATA. For a staged commit, the observation sums sync times across all its private DATA files. |
+| `current_publication` | Writing and durably publishing CURRENT. On the `staged` path, this includes publishing the catalog that selects the private DATA. |
+| `rotation` | Creating and making the new active DATA segment durable and publishing its catalog and CURRENT. An ordinary write on the `rotation` path records one aggregate phase in place of the three separate append, sync and publication observations. |
+| `memory_publication` | Preparing cache entries and making the durable changes visible through the in-memory index and counters. |
+
+`Path` is `append`, `rotation`, `staged`, or `none` for an ordinary call that
+ends before choosing an append path. `Outcome` is `committed`, `not_applied`,
+`unknown`, or `noop`. A known durable commit can have a committed outcome even
+if a later step returns an error. The `noop` outcome identifies a successful
+call that has no records to publish. Foreground calls rejected by DB admission
+have no phase observations. Backup, checkpoint and compaction work does not
+add phase observations, though their use of the writer gate can contribute to
+foreground wait. Counts represent calls reaching the phase. A failed attempt
+records just the phases it reached, and an enabled collector returns series
+after their first observation.
+
+For a Prometheus collector, export one histogram named
+`tarp_commit_phase_duration_seconds` with the `phase`, `path`, and `outcome`
+labels. Convert each entry in `Bounds` to seconds for its matching cumulative
+`Buckets` count, pass `Count` as the observation count, and divide
+`TotalNanoseconds` by one billion for the sum. The implicit `+Inf` bucket uses
+`Count`. Use `rate(tarp_commit_phase_duration_seconds_sum[5m])` for cumulative
+phase work per wall-clock second. The writer-wait series can exceed one
+second of work per second when multiple writers are queued.
+
 ## Recovery report
 
 Both `DB` and `TypedDB` expose `RecoveryInfo()` as an immutable report of the

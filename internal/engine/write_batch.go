@@ -4,6 +4,7 @@ import (
 	"errors"
 	"slices"
 
+	"github.com/anaregdesign/tarp/internal/commitstats"
 	"github.com/anaregdesign/tarp/internal/entrysize"
 	"github.com/anaregdesign/tarp/internal/format"
 	"github.com/anaregdesign/tarp/internal/storage"
@@ -120,23 +121,29 @@ func (db *DB) PrepareMixed(count int, opAt func(int) (MixedOp, error)) (Prepared
 }
 
 // Commit admits a prepared mixed batch after all application codec calls return.
-func (b PreparedMixedBatch) Commit() error {
+func (b PreparedMixedBatch) Commit() (result error) {
 	if err := b.db.admit(); err != nil {
 		return err
 	}
 	defer b.db.done()
+	var timing commitstats.Attempt
+	attempt := b.db.startCommit(&timing)
+	defer func() { b.db.finishCommit(attempt, result) }()
 	if err := b.db.health(); err != nil {
 		return err
 	}
-	return b.apply()
+	return b.apply(attempt)
 }
 
 // ApplyMixed validates, coalesces, and durably commits a mixed WriteBatch.
-func (db *DB) ApplyMixed(count int, opAt func(int) MixedOp) error {
+func (db *DB) ApplyMixed(count int, opAt func(int) MixedOp) (result error) {
 	if err := db.admit(); err != nil {
 		return err
 	}
 	defer db.done()
+	var timing commitstats.Attempt
+	attempt := db.startCommit(&timing)
+	defer func() { db.finishCommit(attempt, result) }()
 	if err := db.health(); err != nil {
 		return err
 	}
@@ -150,17 +157,18 @@ func (db *DB) ApplyMixed(count int, opAt func(int) MixedOp) error {
 	if err != nil {
 		return err
 	}
-	return batch.apply()
+	return batch.apply(attempt)
 }
 
-func (b PreparedMixedBatch) apply() error {
+func (b PreparedMixedBatch) apply(attempt *commitstats.Attempt) error {
 	db, records := b.db, b.records
 	if len(records) == 0 {
 		return nil
 	}
-	previousActive := db.lockMutation()
+	previousActive := db.lockMutation(attempt)
 	invalidatedSealed := false
 	defer func() { db.unlockMutation(previousActive, invalidatedSealed) }()
+	defer attempt.Stop()
 	if err := db.health(); err != nil {
 		return err
 	}
@@ -233,11 +241,13 @@ func (b PreparedMixedBatch) apply() error {
 		}
 	}
 
-	locations, err := db.store.AppendMixedBatchPrepared(surviving, db.health, prepare)
+	locations, err := db.store.AppendMixedBatchPrepared(surviving, db.health, prepare, attempt)
 	if err != nil {
 		db.storageFailure(err)
 		return operationError(op, "commit", err)
 	}
+	attempt.SetOutcome(commitstats.Committed)
+	attempt.Begin(commitstats.MemoryPublication)
 
 	for i, rec := range surviving {
 		db.copyPutValue(rec.Kind, &changes[i].entry, rec.Value)

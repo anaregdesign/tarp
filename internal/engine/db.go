@@ -11,6 +11,7 @@ import (
 	"syscall"
 
 	"github.com/anaregdesign/tarp/internal/cache"
+	"github.com/anaregdesign/tarp/internal/commitstats"
 	"github.com/anaregdesign/tarp/internal/entrysize"
 	"github.com/anaregdesign/tarp/internal/format"
 	"github.com/anaregdesign/tarp/internal/index"
@@ -83,6 +84,7 @@ type DB struct {
 	parity       parityWorker
 	cleaner      cleaner
 	staging      atomic.Bool // one ApplyStaged spool per DB
+	commitStats  *commitstats.Recorder
 }
 
 // Open creates or reopens a database and starts automatic incremental compaction.
@@ -126,6 +128,9 @@ func openDB(ctx context.Context, dir string, opts Options, existingOnly bool, fs
 		return nil, operationError("open", "recovery", err)
 	}
 	db := &DB{opts: opts, store: s, keys: keys, segments: make(map[uint64]*storage.DataSegment), cache: cache.New(opts.ValueCacheBudgetBytes), closed: make(chan struct{}), hooks: hooks}
+	if opts.CommitTelemetry {
+		db.commitStats = new(commitstats.Recorder)
+	}
 	db.resident, _ = keys.(index.ResidentLookup)
 	db.batchReadSlots = make(chan struct{}, opts.BatchGetReadConcurrency)
 	db.cond = sync.NewCond(&db.life)
@@ -342,38 +347,46 @@ func (db *DB) GetContext(ctx context.Context, key []byte) ([]byte, error) {
 
 // Put durably upserts one value. A single oversized entry is rejected before
 // changing files, the old value or cache recency. Full caches evict exact LRU.
-func (db *DB) Put(key, value []byte) error {
+func (db *DB) Put(key, value []byte) (result error) {
 	if err := db.admit(); err != nil {
 		return err
 	}
 	defer db.done()
+	var timing commitstats.Attempt
+	attempt := db.startCommit(&timing)
+	defer func() { db.finishCommit(attempt, result) }()
 	if err := db.opts.checkSize(uint64(len(key)), uint64(len(value))); err != nil {
 		return err
 	}
-	return db.mutate(format.Put, key, value)
+	return db.mutate(format.Put, key, value, attempt)
 }
 
 // Delete durably removes one key. Missing keys return ErrNotFound without a write.
-func (db *DB) Delete(key []byte) error {
+func (db *DB) Delete(key []byte) (result error) {
 	if err := db.admit(); err != nil {
 		return err
 	}
 	defer db.done()
+	var timing commitstats.Attempt
+	attempt := db.startCommit(&timing)
+	defer func() { db.finishCommit(attempt, result) }()
 	if len(key) == 0 {
 		return ErrEmptyKey
 	}
-	return db.mutate(format.Delete, key, nil)
+	return db.mutate(format.Delete, key, nil, attempt)
 }
 
 // lockMutation notifies automatic maintenance of queued writers and returns the
 // active file ID used to detect a rotation when releasing the writer gate.
-func (db *DB) lockMutation() uint64 {
+func (db *DB) lockMutation(attempt *commitstats.Attempt) uint64 {
 	db.cleaner.writers.Add(1)
 	hooks := db.hooks
 	if hooks != nil && hooks.WriterWait != nil {
 		hooks.WriterWait(false)
 	}
+	attempt.Begin(commitstats.WriterWait)
 	db.writer.Lock()
+	attempt.Begin(commitstats.Prepare)
 	if hooks != nil && hooks.WriterWait != nil {
 		hooks.WriterWait(true)
 	}
@@ -402,14 +415,15 @@ func (db *DB) unlockMutation(previousActive uint64, invalidatedSealed bool) {
 	}
 }
 
-func (db *DB) mutate(kind uint8, key, value []byte) error {
+func (db *DB) mutate(kind uint8, key, value []byte, attempt *commitstats.Attempt) error {
 	op := "put"
 	if kind == format.Delete {
 		op = "delete"
 	}
-	previousActive := db.lockMutation()
+	previousActive := db.lockMutation(attempt)
 	invalidatedSealed := false
 	defer func() { db.unlockMutation(previousActive, invalidatedSealed) }()
+	defer attempt.Stop()
 	if err := db.health(); err != nil {
 		return err
 	}
@@ -439,11 +453,13 @@ func (db *DB) mutate(kind uint8, key, value []byte) error {
 	if err := db.checkWriteReserve(op, entrysize.RecordBytes(uint64(len(key)), uint64(len(value)))); err != nil {
 		return err
 	}
-	loc, err := db.store.AppendPrepared(kind, key, value, db.health, prepare)
+	loc, err := db.store.AppendPrepared(kind, key, value, db.health, prepare, attempt)
 	if err != nil {
 		db.storageFailure(err)
 		return operationError(op, "commit", err)
 	}
+	attempt.SetOutcome(commitstats.Committed)
+	attempt.Begin(commitstats.MemoryPublication)
 	db.copyPutValue(kind, &entry, value)
 	db.indexGate.Lock()
 	defer db.indexGate.Unlock()
