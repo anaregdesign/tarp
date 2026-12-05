@@ -20,6 +20,7 @@ func TestMaintenanceRetryRequiresOneLocalizedFailure(t *testing.T) {
 		&destinationError{syscall.EIO},
 		&IndexWorkError{Err: syscall.EIO},
 		errors.Join(&BackupInspectionError{Err: fmt.Errorf("nested operation: %w", read)}),
+		errors.Join(&BackupDestinationAdmissionError{Err: fmt.Errorf("nested operation: %w", read)}),
 		errors.Join(read, syscall.EACCES),
 		fmt.Errorf("cleanup: %w", errors.Join(read, context.DeadlineExceeded)),
 	} {

@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"maps"
@@ -130,8 +131,26 @@ func TestStagedApplySelectorFailurePreservesWholeCommit(t *testing.T) {
 				}
 			}
 
+			releases := 0
+			acquire := func(_ context.Context, scratch syscall.RawConn, _ uint64) (func(), error) {
+				if err := scratch.Control(func(uintptr) {}); err != nil {
+					t.Fatalf("acquiring lease without a live scratch fd: %v", err)
+				}
+				return func() {
+					// Probe the internal connection only to assert Tarp has
+					// already closed it before returning the lease.
+					called := false
+					if err := scratch.Control(func(uintptr) { called = true }); err == nil || called {
+						t.Errorf("releasing lease before closing scratch: %v", err)
+					}
+					releases++
+				}, nil
+			}
 			armed = true
-			err := db.ApplyStaged(t.Context(), mutations)
+			err := db.ApplyStagedWithInputLease(t.Context(), mutations, 1024, acquire)
+			if releases != 1 {
+				t.Fatalf("failed selector released the input lease %d times", releases)
+			}
 			var op *OpError
 			if armed || !errors.Is(err, ErrNoSpace) || !errors.As(err, &op) || op.Outcome != tc.outcome {
 				t.Fatalf("injected error returned %v, want %s", err, tc.outcome)
@@ -149,8 +168,11 @@ func TestStagedApplySelectorFailurePreservesWholeCommit(t *testing.T) {
 				if _, err := old.Get([]byte("c")); !errors.Is(err, ErrNotFound) {
 					t.Fatalf("old selection exposes new key: %v", err)
 				}
-				if err := db.ApplyStaged(t.Context(), mutations); err != nil {
+				if err := db.ApplyStagedWithInputLease(t.Context(), mutations, 1024, acquire); err != nil {
 					t.Fatalf("retry failed: %v", err)
+				}
+				if releases != 2 {
+					t.Fatalf("committed retry released the input lease %d times total", releases)
 				}
 				checkStatsAgainstReplay(t, db)
 			} else {

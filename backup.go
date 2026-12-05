@@ -2,9 +2,32 @@ package tarp
 
 import (
 	"context"
+	"syscall"
 
 	"github.com/anaregdesign/tarp/internal/engine"
 )
+
+// BackupWithDestinationLease acquires space for the exact encoded destination
+// image of a single committed cut before copying any image file. Use acquire's
+// borrowed directory connection to identify the destination filesystem during
+// the callback. A successful acquire must return a nonnil release. Tarp calls
+// any returned release after publication or attempted cleanup, including on
+// refusal. A nonnil inspect observes the same cut as [DB.BackupWithSnapshot].
+//
+// The encoded byte total covers the destination image files. Directory and
+// filesystem overhead, verification workspace, and later image retention have
+// their own lifetimes. Callbacks must return promptly and must not wait for the
+// source DB to close. Acquire and inspect should honor ctx cancellation.
+func (db *DB) BackupWithDestinationLease(
+	ctx context.Context, destination string, inspect func(*Snapshot) error,
+	acquire func(context.Context, syscall.RawConn, uint64) (func(), error),
+) error {
+	var view func(*engine.Snapshot) error
+	if inspect != nil {
+		view = func(snapshot *engine.Snapshot) error { return inspect((*Snapshot)(snapshot)) }
+	}
+	return (*engine.DB)(db).BackupWithDestinationLease(ctx, destination, view, acquire)
+}
 
 // BackupWithSnapshot publishes a backup as in [DB.Backup] and invokes inspect
 // with a read view of the exact committed state in the image. After validating

@@ -10,6 +10,7 @@ import (
 	"iter"
 	"os"
 	"slices"
+	"syscall"
 	"time"
 
 	"github.com/anaregdesign/tarp/internal/commitstats"
@@ -26,7 +27,24 @@ const (
 	stagedApplyOp          = "apply staged"
 )
 
-func (db *DB) ApplyStaged(ctx context.Context, mutations iter.Seq2[MixedOp, error]) (result error) {
+func (db *DB) ApplyStaged(ctx context.Context, mutations iter.Seq2[MixedOp, error]) error {
+	return db.applyStaged(ctx, mutations, MaxStagedApplyBytes, nil)
+}
+
+func (db *DB) ApplyStagedWithInputLease(
+	ctx context.Context, mutations iter.Seq2[MixedOp, error], maxInputBytes uint64,
+	acquire func(context.Context, syscall.RawConn, uint64) (func(), error),
+) error {
+	if maxInputBytes == 0 || maxInputBytes > MaxStagedApplyBytes || acquire == nil {
+		return operationError(stagedApplyOp, "admission", fmt.Errorf("%w: staged input lease requires a positive byte limit within MaxStagedApplyBytes and an acquire callback", ErrInvalidOptions))
+	}
+	return db.applyStaged(ctx, mutations, maxInputBytes, acquire)
+}
+
+func (db *DB) applyStaged(
+	ctx context.Context, mutations iter.Seq2[MixedOp, error], maxInputBytes uint64,
+	acquire func(context.Context, syscall.RawConn, uint64) (func(), error),
+) (result error) {
 	if ctx == nil {
 		return validContextError(stagedApplyOp)
 	}
@@ -63,8 +81,11 @@ func (db *DB) ApplyStaged(ctx context.Context, mutations iter.Seq2[MixedOp, erro
 		if err := input.file.Close(); err != nil {
 			result = stagedCleanup(result, input.committed, err)
 		}
+		if input.release != nil {
+			input.release()
+		}
 	}()
-	if err := db.prepareStagedInput(ctx, input, mutations, attempt); err != nil {
+	if err := db.prepareStagedInput(ctx, input, mutations, maxInputBytes, acquire, attempt); err != nil {
 		return &OpError{Operation: stagedApplyOp, Phase: "input", Outcome: NotApplied, Err: publicCause(err)}
 	}
 	if input.count == 0 {
@@ -75,12 +96,16 @@ func (db *DB) ApplyStaged(ctx context.Context, mutations iter.Seq2[MixedOp, erro
 
 type stagedInput struct {
 	file      *os.File
+	release   func()
 	count     int
 	bytes     uint64
 	committed bool
 }
 
-func (db *DB) prepareStagedInput(ctx context.Context, input *stagedInput, mutations iter.Seq2[MixedOp, error], attempt *commitstats.Attempt) error {
+func (db *DB) prepareStagedInput(
+	ctx context.Context, input *stagedInput, mutations iter.Seq2[MixedOp, error], maxInputBytes uint64,
+	acquire func(context.Context, syscall.RawConn, uint64) (func(), error), attempt *commitstats.Attempt,
+) error {
 	var previous []byte
 	var writer *bufio.Writer
 	var allowance uint64
@@ -109,8 +134,8 @@ func (db *DB) prepareStagedInput(ctx context.Context, input *stagedInput, mutati
 			return &BatchLimitError{Kind: BatchEntrySizeLimit, Index: position, Entry: size}
 		}
 		recordBytes := entrysize.RecordBytes(uint64(len(change.Key)), uint64(len(change.Value)))
-		if input.bytes+recordBytes > MaxStagedApplyBytes {
-			return &BatchLimitError{Kind: BatchRecordBytesLimit, Index: position, Actual: input.bytes + recordBytes, Limit: MaxStagedApplyBytes}
+		if input.bytes+recordBytes > maxInputBytes {
+			return &BatchLimitError{Kind: BatchRecordBytesLimit, Index: position, Actual: input.bytes + recordBytes, Limit: maxInputBytes}
 		}
 		if writer == nil {
 			allowance, err = db.stagedScratchAllowance(attempt)
@@ -127,6 +152,25 @@ func (db *DB) prepareStagedInput(ctx context.Context, input *stagedInput, mutati
 			input.file, err = platform.OpenScratch(dir, "tarp-staged-input-*")
 			if err != nil {
 				return err
+			}
+			if acquire != nil {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				file, err := input.file.SyscallConn()
+				if err != nil {
+					return err
+				}
+				input.release, err = acquire(ctx, file, maxInputBytes)
+				if err != nil {
+					return err
+				}
+				if input.release == nil {
+					return fmt.Errorf("%w: staged input lease returned no release callback", ErrInvalidOptions)
+				}
+				if err := ctx.Err(); err != nil {
+					return err
+				}
 			}
 			writer = bufio.NewWriterSize(input.file, 32<<10)
 		}

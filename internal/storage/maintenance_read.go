@@ -33,7 +33,7 @@ func failedDataRead(err error) *dataReadError {
 		switch e := err.(type) {
 		case *dataReadError:
 			return e
-		case *BackupInspectionError:
+		case *BackupInspectionError, *BackupDestinationAdmissionError:
 			return nil
 		case interface{ Unwrap() []error }:
 			causes := e.Unwrap()

@@ -3,6 +3,7 @@ package tarp
 import (
 	"context"
 	"iter"
+	"syscall"
 
 	"github.com/anaregdesign/tarp/internal/engine"
 )
@@ -40,4 +41,28 @@ const (
 // stream is active. Successful publication clears the value cache.
 func (db *DB) ApplyStaged(ctx context.Context, mutations iter.Seq2[StagedMutation, error]) error {
 	return (*engine.DB)(db).ApplyStaged(ctx, mutations)
+}
+
+// ApplyStagedWithInputLease applies the same mutations as ApplyStaged with a
+// caller-owned lease for the encoded input spool. maxInputBytes must be in
+// [1, MaxStagedApplyBytes]. It includes record headers and Deletes of absent
+// keys. Exceeding it aborts before writing the offending record.
+//
+// After validating the first mutation and opening the private scratch file,
+// Tarp calls acquire with the declared maximum and a borrowed connection to
+// that file before writing to it. Use the connection only for inspection during
+// acquire. Do not retain it, close its descriptor, or modify the file. A
+// successful acquire returns a nonnil release. Tarp calls any returned release
+// once, after closing the scratch file, including when acquire fails. Acquire
+// should return promptly on cancellation and release should return promptly.
+// Database Close waits for this operation. Neither callback may call Close
+// on this handle or wait for its shutdown.
+//
+// The lease covers only the input spool. Tarp's own space checks still apply
+// to the spool, replacement DATA and publication. Empty input uses no lease.
+func (db *DB) ApplyStagedWithInputLease(
+	ctx context.Context, mutations iter.Seq2[StagedMutation, error], maxInputBytes uint64,
+	acquire func(context.Context, syscall.RawConn, uint64) (release func(), err error),
+) error {
+	return (*engine.DB)(db).ApplyStagedWithInputLease(ctx, mutations, maxInputBytes, acquire)
 }

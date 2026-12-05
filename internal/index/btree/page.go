@@ -128,7 +128,7 @@ func (c rawCell) key() keyRef {
 }
 func (c rawCell) compare(s *pager, key string) (int, error) {
 	if c.tail != 0 {
-		return c.key().compare(s, key)
+		return c.stream(s.read).compareString(key)
 	}
 	n := min(len(c.sharedKeyPrefix), len(key))
 	if cmp := compareBytesString(c.sharedKeyPrefix[:n], key[:n]); cmp != 0 {
@@ -288,11 +288,7 @@ func putAddress(b []byte, a index.Address) {
 	order.PutUint64(b[24:], uint64(a.ValueBytes))
 	order.PutUint64(b[32:], a.Sequence)
 }
-func (k keyRef) compare(s *pager, key string) (int, error) {
-	if k.tail == 0 {
-		return strings.Compare(k.inline, key), nil
-	}
-	r := stream(k, s.read)
+func (r *keyStream) compareString(key string) (int, error) {
 	for {
 		b, err := r.bytes()
 		if err != nil {
@@ -394,7 +390,7 @@ func (p *page) setChild(i int, id uint64) {
 // keyStream compares and copies overflow keys one page at a time. It can
 // stop after a separator prefix without materializing either full key.
 type keyStream struct {
-	data                       []byte
+	data, suffix               []byte
 	tail, remaining            uint64
 	cycleAt, cyclePower, steps uint64
 	read                       func(uint64) (*page, error)
@@ -403,7 +399,15 @@ type keyStream struct {
 func stream(k keyRef, read func(uint64) (*page, error)) *keyStream {
 	return &keyStream{data: []byte(k.inline), tail: k.tail, remaining: k.length - uint64(len(k.inline)), read: read}
 }
+func (r rawCell) stream(read func(uint64) (*page, error)) *keyStream {
+	return &keyStream{data: r.sharedKeyPrefix, suffix: r.suffix, tail: r.tail,
+		remaining: r.length - uint64(len(r.sharedKeyPrefix)+len(r.suffix)), read: read}
+}
+
 func (c *keyStream) bytes() ([]byte, error) {
+	if len(c.data) == 0 && len(c.suffix) != 0 {
+		c.data, c.suffix = c.suffix, nil
+	}
 	if len(c.data) > 0 || c.remaining == 0 {
 		return c.data, nil
 	}
@@ -430,7 +434,10 @@ func (c *keyStream) bytes() ([]byte, error) {
 	return c.data, nil
 }
 func compareKeys(a, b keyRef, read func(uint64) (*page, error)) (int, uint64, error) {
-	l, r := stream(a, read), stream(b, read)
+	return compareKeyStreams(stream(a, read), stream(b, read))
+}
+
+func compareKeyStreams(l, r *keyStream) (int, uint64, error) {
 	var matched uint64
 	for {
 		left, err := l.bytes()
@@ -470,7 +477,7 @@ func (p *page) validateOrder(read func(uint64) (*page, error)) error {
 			cmp = bytes.Compare(prev.suffix, current.suffix)
 		} else {
 			var err error
-			cmp, _, err = compareKeys(prev.key(), current.key(), read)
+			cmp, _, err = compareKeyStreams(prev.stream(read), current.stream(read))
 			if err != nil {
 				return err
 			}

@@ -3,6 +3,7 @@ package engine
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"iter"
 	"sync"
 
@@ -126,6 +127,18 @@ func (s *Snapshot) Get(key []byte) ([]byte, error) {
 
 // GetContext allows ctx to cancel a wait for DATA repair of a captured value.
 func (s *Snapshot) GetContext(ctx context.Context, key []byte) ([]byte, error) {
+	return s.getContext(ctx, key, nil)
+}
+
+// GetContextWithAdmission gates an owned value on its pinned index width.
+func (s *Snapshot) GetContextWithAdmission(ctx context.Context, key []byte, admit func(int64) error) ([]byte, error) {
+	if admit == nil {
+		return nil, operationError("get", "admission", fmt.Errorf("tarp: nil value admission callback"))
+	}
+	return s.getContext(ctx, key, admit)
+}
+
+func (s *Snapshot) getContext(ctx context.Context, key []byte, admit func(int64) error) ([]byte, error) {
 	if err := s.acquire(); err != nil {
 		return nil, err
 	}
@@ -135,7 +148,12 @@ func (s *Snapshot) GetContext(ctx context.Context, key []byte) ([]byte, error) {
 	if err := db.admit(); err != nil {
 		return nil, err
 	}
-	defer db.done()
+	dbAdmitted := true
+	defer func() {
+		if dbAdmitted {
+			db.done()
+		}
+	}()
 
 	if ctx == nil {
 		return nil, validContextError("get")
@@ -154,10 +172,12 @@ func (s *Snapshot) GetContext(ctx context.Context, key []byte) ([]byte, error) {
 	}
 	sameRevision := db.revision == s.revision
 	if sameRevision {
-		if value, ok := db.cache.Get(key); ok {
-			countLookup(&db.stats.ValueCache.Hits)
-			db.state.Unlock()
-			return bytes.Clone(value), nil
+		if admit == nil {
+			if value, ok := db.cache.Get(key); ok {
+				countLookup(&db.stats.ValueCache.Hits)
+				db.state.Unlock()
+				return bytes.Clone(value), nil
+			}
 		}
 		if int64(len(key)) > db.opts.MaxRecordBytes-format.RecordHeaderBytes {
 			countLookup(&db.stats.MissingKeyLookups)
@@ -187,9 +207,50 @@ func (s *Snapshot) GetContext(ctx context.Context, key []byte) ([]byte, error) {
 		}
 		return nil, ErrNotFound
 	}
+	if admit != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, operationError("get", "context", err)
+		}
+		// Verify the indexed width against what ReadValue can allocate
+		// after its exact record and key length checks.
+		headerAndKey := int64(format.RecordHeaderBytes) + int64(len(k))
+		if addr.RecordBytes < headerAndKey || addr.RecordBytes > db.opts.MaxRecordBytes ||
+			addr.ValueBytes != addr.RecordBytes-headerAndKey {
+			err := fmt.Errorf("%w: invalid indexed value length", format.ErrCorrupt)
+			db.poison(err)
+			return nil, operationError("get", "index", err)
+		}
+		// Keep the Snapshot pin, and let Close or other DB operations
+		// proceed even while the caller decides about its reservation.
+		db.done()
+		dbAdmitted = false
+		if err := admit(addr.ValueBytes); err != nil {
+			return nil, err
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, operationError("get", "context", err)
+		}
+		if err := db.admit(); err != nil {
+			return nil, err
+		}
+		dbAdmitted = true
+	}
 	if sameRevision {
 		db.state.Lock()
 		if db.revision == s.revision {
+			if admit != nil {
+				if value, ok := db.cache.Get([]byte(k)); ok {
+					countLookup(&db.stats.ValueCache.Hits)
+					db.state.Unlock()
+					// A current cache entry must describe the same address.
+					if int64(len(value)) != addr.ValueBytes {
+						err := fmt.Errorf("%w: cache value length differs from index", format.ErrCorrupt)
+						db.poison(err)
+						return nil, operationError("get", "cache", err)
+					}
+					return bytes.Clone(value), nil
+				}
+			}
 			countLookup(&db.stats.ValueCache.Misses)
 		}
 		db.state.Unlock()
@@ -219,7 +280,7 @@ func (s *Snapshot) GetContext(ctx context.Context, key []byte) ([]byte, error) {
 		db.state.Unlock()
 		return nil, err
 	}
-	if db.revision == s.revision {
+	if admit == nil && db.revision == s.revision {
 		db.cache.Put(k, value)
 		db.state.Unlock()
 		return bytes.Clone(value), nil
@@ -346,4 +407,14 @@ func (s *Snapshot) KeysPrefix(ctx context.Context, encodedPrefix []byte) iter.Se
 // bytewise lexicographic order from this snapshot without reading DATA segments.
 func (s *Snapshot) KeysRange(ctx context.Context, lower, upper []byte, reverse bool) iter.Seq2[[]byte, error] {
 	return s.db.scanKeys(ctx, s, index.OrderedScan(lower, upper, reverse))
+}
+
+// KeysRangeWithAdmission gates ordered owned keys before copying.
+func (s *Snapshot) KeysRangeWithAdmission(ctx context.Context, lower, upper []byte, reverse bool, admit func(int) error) iter.Seq2[[]byte, error] {
+	if admit == nil {
+		return func(yield func([]byte, error) bool) {
+			yield(nil, operationError("keys", "admission", fmt.Errorf("tarp: nil key admission callback")))
+		}
+	}
+	return s.db.scanAdmittedKeys(ctx, s, index.OrderedScan(lower, upper, reverse), admit)
 }
