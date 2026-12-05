@@ -6,13 +6,13 @@ tests, and measurement tools use the Go standard library only.
 ## Quick start
 
 Use Go 1.26.0 or later on Linux or macOS (amd64 or arm64). This quick start
-uses [v0.16.0](https://github.com/anaregdesign/tarp/tree/v0.16.0).
+uses [v0.19.0](https://github.com/anaregdesign/tarp/tree/v0.19.0).
 
 ```sh
 mkdir tarp-example
 cd tarp-example
 go mod init example.com/tarp-example
-go get github.com/anaregdesign/tarp@v0.16.0
+go get github.com/anaregdesign/tarp@v0.19.0
 ```
 
 Save this as `main.go` to write a key to the local `store` directory and read it back.
@@ -464,6 +464,14 @@ Use `GetContext` on a DB or snapshot, including the typed APIs, for a point
 read with a request deadline. A canceled caller can leave a shared sealed DATA
 repair in progress. Filesystem calls already in progress can finish before the
 point read returns.
+
+On a raw `Snapshot`, use `GetAppendContext(ctx, dst[:0], key)` to read into a
+reusable caller-owned buffer. Use the returned slice for the next call; passing
+a nonempty `dst` preserves its prefix and appends after it. Use a separate buffer
+per concurrent reader, and consume or copy the result before reusing the buffer.
+A successful empty value appends nothing, even if `dst` was nil. On error,
+including `ErrNotFound`, the result is nil and `dst` is unchanged. `Get` and
+`GetContext` still return independently owned values.
 
 ## Contract
 

@@ -45,6 +45,20 @@ func (s *Snapshot) GetContext(ctx context.Context, key []byte) ([]byte, error) {
 	return (*engine.Snapshot)(s).GetContext(ctx, key)
 }
 
+// GetAppendContext appends key's value at the captured sequence to dst, leaving
+// its existing prefix intact and reusing its backing array if capacity permits.
+// The result is caller-owned and never shares storage with Tarp. Pass dst[:0]
+// to reuse a buffer for successive values, and do not use overlapping buffers
+// for concurrent calls. The append can overwrite key if it aliases dst's spare
+// capacity.
+//
+// An empty value returns dst unchanged with a nil error, even if dst is nil.
+// On error, including [ErrNotFound], it returns nil and leaves dst unchanged.
+// Cancellation and DATA verification behave as in [Snapshot.GetContext].
+func (s *Snapshot) GetAppendContext(ctx context.Context, dst, key []byte) ([]byte, error) {
+	return (*engine.Snapshot)(s).GetAppendContext(ctx, dst, key)
+}
+
 // GetContextWithAdmission reads an independently owned value. After finding
 // key in the snapshot, it calls admit with the exact encoded value byte count
 // before reading the DATA record or copying a cached value. An empty value

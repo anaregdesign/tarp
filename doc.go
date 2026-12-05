@@ -29,6 +29,8 @@
 // point in time. Check each result's Found field. For a report that combines
 // several lookups or scans while writes continue, capture one [DB.Snapshot],
 // use it for every read, and close it when finished to release its segment pins.
+// Use [Snapshot.GetAppendContext] with dst[:0] to reuse a caller-owned buffer
+// across point reads.
 //
 // To enumerate keys, use [DB.Keys] or [DB.KeysPrefix]. These read the index
 // alone. To export values as well, use [DB.Scan] or [DB.ScanPrefix]. For
