@@ -24,8 +24,12 @@ func (db *DB) KeysRange(ctx context.Context, lower, upper []byte, reverse bool) 
 }
 
 func (db *DB) scanKeys(ctx context.Context, snapshot *Snapshot, query index.Scan) iter.Seq2[[]byte, error] {
+	return db.scanAdmittedKeys(ctx, snapshot, query, nil)
+}
+
+func (db *DB) scanAdmittedKeys(ctx context.Context, snapshot *Snapshot, query index.Scan, admit func(int) error) iter.Seq2[[]byte, error] {
 	return func(yield func([]byte, error) bool) {
-		err := db.walkSnapshot(ctx, snapshot, query, "keys", func(k, _ []byte) bool { return yield(k, nil) })
+		err := db.walkSnapshot(ctx, snapshot, query, "keys", admit, func(k, _ []byte) bool { return yield(k, nil) })
 		if err != nil {
 			yield(nil, err)
 		}

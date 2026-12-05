@@ -7,6 +7,7 @@ import (
 	"errors"
 	"iter"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/anaregdesign/tarp"
@@ -197,6 +198,115 @@ func TestApplyStagedRejectsIncompleteOrUnorderedStream(t *testing.T) {
 			if got := db.Stats(); got.WriteCommits != 1 || got.WrittenRecords != 1 || got.LiveKeys != 1 {
 				t.Fatalf("rejected staged stats = %+v", got)
 			}
+		})
+	}
+}
+
+func TestApplyStagedWithInputLeaseAdmission(t *testing.T) {
+	refused := errors.New("scratch allowance exhausted")
+	producerFailure := errors.New("stream interrupted")
+	const firstBytes = 48 + uint64(len("a")+len("x"))
+	const bothBytes = firstBytes + 48 + uint64(len("missing"))
+	for _, tc := range []struct {
+		name                      string
+		limit                     uint64
+		empty, cancel, second     bool
+		want, acquireErr, nextErr error
+		acquires, releases        int
+	}{
+		{name: "empty", limit: bothBytes, empty: true},
+		{name: "exact bound includes absent delete", limit: bothBytes, second: true, acquires: 1, releases: 1},
+		{name: "oversized first record", limit: firstBytes - 1, want: tarp.ErrTooLarge},
+		{name: "absent delete exceeds bound", limit: bothBytes - 1, second: true, want: tarp.ErrTooLarge, acquires: 1, releases: 1},
+		{name: "refusal releases partial lease", limit: firstBytes, acquireErr: refused, want: refused, acquires: 1, releases: 1},
+		{name: "canceled during acquisition", limit: firstBytes, cancel: true, want: context.Canceled, acquires: 1, releases: 1},
+		{name: "producer failure", limit: firstBytes, nextErr: producerFailure, want: producerFailure, acquires: 1, releases: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			db := openPublicDB(t, t.TempDir(), tarp.Options{})
+			if err := db.Put([]byte("a"), []byte("old")); err != nil {
+				t.Fatal(err)
+			}
+			acquires, releases := 0, 0
+			mutations := func(yield func(tarp.StagedMutation, error) bool) {
+				if tc.empty || !yield(tarp.StagedMutation{Key: []byte("a"), Value: []byte("x")}, nil) {
+					return
+				}
+				if acquires != 1 || releases != 0 {
+					t.Fatalf("scratch ownership after the first row = %d/%d", acquires, releases)
+				}
+				if tc.nextErr != nil {
+					yield(tarp.StagedMutation{}, tc.nextErr)
+				} else if tc.second {
+					yield(tarp.StagedMutation{Key: []byte("missing"), Value: []byte("ignored"), Delete: true}, nil)
+				}
+			}
+			err := db.ApplyStagedWithInputLease(ctx, mutations, tc.limit,
+				func(_ context.Context, scratch syscall.RawConn, maxBytes uint64) (func(), error) {
+					acquires++
+					inspected := false
+					if err := scratch.Control(func(uintptr) { inspected = true }); err != nil || !inspected || maxBytes != tc.limit {
+						t.Fatalf("scratch identity or limit = %t/%d/%v", inspected, maxBytes, err)
+					}
+					assertStagedValues(t, db, map[string]string{"a": "old"})
+					if tc.cancel {
+						cancel()
+					}
+					return func() { releases++ }, tc.acquireErr
+				})
+			if acquires != tc.acquires || releases != tc.releases {
+				t.Fatalf("scratch ownership = %d acquires and %d releases", acquires, releases)
+			}
+			if tc.want == nil && !tc.empty {
+				if err != nil {
+					t.Fatal(err)
+				}
+				assertStagedSequence(t, db, 2)
+				assertStagedValues(t, db, map[string]string{"a": "x"}, "missing")
+				return
+			}
+			if !errors.Is(err, tc.want) {
+				t.Fatalf("ApplyStagedWithInputLease = %v, want %v", err, tc.want)
+			}
+			if err != nil {
+				var op *tarp.OpError
+				if !errors.As(err, &op) || op.Outcome != tarp.NotApplied {
+					t.Fatalf("input failure was not definitely unapplied: %v", err)
+				}
+			}
+			assertStagedSequence(t, db, 1)
+			assertStagedValues(t, db, map[string]string{"a": "old"}, "missing")
+		})
+	}
+}
+
+func TestApplyStagedWithInputLeaseRejectsInvalidLease(t *testing.T) {
+	db := openPublicDB(t, t.TempDir(), tarp.Options{})
+	acquire := func(context.Context, syscall.RawConn, uint64) (func(), error) { return nil, nil }
+	for _, tc := range []struct {
+		name    string
+		max     uint64
+		acquire func(context.Context, syscall.RawConn, uint64) (func(), error)
+		pulled  bool
+	}{
+		{name: "zero limit", acquire: acquire},
+		{name: "above staged limit", max: tarp.MaxStagedApplyBytes + 1, acquire: acquire},
+		{name: "missing acquire", max: 512},
+		{name: "missing release", max: 512, acquire: acquire, pulled: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pulled := false
+			input := func(yield func(tarp.StagedMutation, error) bool) {
+				pulled = true
+				yield(tarp.StagedMutation{Key: []byte("a")}, nil)
+			}
+			err := db.ApplyStagedWithInputLease(t.Context(), input, tc.max, tc.acquire)
+			if !errors.Is(err, tarp.ErrInvalidOptions) || pulled != tc.pulled {
+				t.Fatalf("invalid lease = %v, pulled = %t", err, pulled)
+			}
+			assertStagedSequence(t, db, 0)
 		})
 	}
 }

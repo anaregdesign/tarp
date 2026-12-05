@@ -3,6 +3,8 @@ package engine
 import (
 	"context"
 	"errors"
+	"fmt"
+	"syscall"
 	"time"
 
 	"github.com/anaregdesign/tarp/internal/storage"
@@ -11,7 +13,7 @@ import (
 // Backup durably publishes a consistent point-in-time directory while writes
 // continue. Destination must not exist, and its parent must be caller-controlled.
 func (db *DB) Backup(ctx context.Context, destination string) error {
-	return db.backupImage(ctx, destination, nil)
+	return db.backupImage(ctx, destination, nil, nil)
 }
 
 // BackupWithSnapshot gives the caller a borrowed view of the frozen backup cut
@@ -20,10 +22,21 @@ func (db *DB) BackupWithSnapshot(ctx context.Context, destination string, inspec
 	if inspect == nil {
 		return operationError("backup", "snapshot", errors.New("tarp: nil snapshot callback"))
 	}
-	return db.backupImage(ctx, destination, inspect)
+	return db.backupImage(ctx, destination, inspect, nil)
 }
 
-func (db *DB) backupImage(ctx context.Context, destination string, inspect func(*Snapshot) error) error {
+func (db *DB) BackupWithDestinationLease(ctx context.Context, destination string, inspect func(*Snapshot) error,
+	acquire func(context.Context, syscall.RawConn, uint64) (func(), error),
+) error {
+	if acquire == nil {
+		return operationError("backup", "destination admission", fmt.Errorf("%w: nil destination lease callback", ErrInvalidOptions))
+	}
+	return db.backupImage(ctx, destination, inspect, acquire)
+}
+
+func (db *DB) backupImage(ctx context.Context, destination string, inspect func(*Snapshot) error,
+	acquire func(context.Context, syscall.RawConn, uint64) (func(), error),
+) error {
 	if err := db.admit(); err != nil {
 		return err
 	}
@@ -77,9 +90,13 @@ func (db *DB) backupImage(ctx context.Context, destination string, inspect func(
 		beforePublish = func() error { return inspect(snapshot) }
 	}
 	err = db.store.RetryMaintenance(ctx, capture.Segments, func() error {
-		return storage.Backup(ctx, capture, db.store.Config, db.store.IO, destination, yield, db.newIndex, beforePublish)
+		return storage.Backup(ctx, capture, db.store.Config, db.store.IO, destination, yield, db.newIndex, beforePublish, acquire)
 	}, nil)
 	if err != nil {
+		var admission *storage.BackupDestinationAdmissionError
+		if errors.As(err, &admission) {
+			return &OpError{Operation: "backup", Phase: "destination admission", Outcome: NotApplied, Err: err}
+		}
 		var inspection *storage.BackupInspectionError
 		if errors.As(err, &inspection) {
 			return &OpError{Operation: "backup", Phase: "snapshot", Outcome: NotApplied, Err: err}

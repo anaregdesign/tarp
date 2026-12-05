@@ -1,6 +1,7 @@
 package btree
 
 import (
+	"context"
 	"os"
 	"sort"
 	"strings"
@@ -26,6 +27,13 @@ func newReadWorkspace(budget int64) readWorkspace {
 }
 
 func (v *view) beginRead() error {
+	return v.beginReadContext(context.Background())
+}
+
+func (v *view) beginReadContext(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	t := v.tree
 	w := &t.reads
 	select {
@@ -38,6 +46,9 @@ func (v *view) beginRead() error {
 		case <-t.stopped:
 			w.waitNS.Add(uint64(time.Since(start)))
 			return os.ErrClosed
+		case <-ctx.Done():
+			w.waitNS.Add(uint64(time.Since(start)))
+			return ctx.Err()
 		}
 		w.waitNS.Add(uint64(time.Since(start)))
 	}

@@ -379,8 +379,10 @@ type Catalog struct {
 	Index                                           IndexCheckpoint
 }
 
+const metadataEnvelopeBytes = 32
+
 func envelope(magic string, payload []byte) []byte {
-	b := make([]byte, 32+len(payload))
+	b := make([]byte, metadataEnvelopeBytes+len(payload))
 	copy(b, magic)
 	order.PutUint64(b[12:], uint64(len(payload)))
 	order.PutUint32(b[20:], crc32.Checksum(payload, table))
@@ -575,9 +577,14 @@ type Backup struct {
 }
 
 const (
-	backupSignature   = "TARPBKUP"
-	backupPrefixBytes = 56
+	backupSignature          = "TARPBKUP"
+	backupPrefixBytes        = 56
+	backupFileFixedBytes     = 2 + 8 + sha256.Size
+	BackupManifestFixedBytes = metadataEnvelopeBytes + backupPrefixBytes
 )
+
+// BackupManifestFileBytes includes the fixed entry and its encoded basename.
+func BackupManifestFileBytes(name string) int { return backupFileFixedBytes + len(name) }
 
 func EncodeBackup(b Backup) []byte {
 	p := make([]byte, backupPrefixBytes)
@@ -586,7 +593,7 @@ func EncodeBackup(b Backup) []byte {
 		order.PutUint64(p[16+8*i:], n)
 	}
 	for _, f := range b.Files {
-		q := make([]byte, 2+len(f.Name)+8+sha256.Size)
+		q := make([]byte, BackupManifestFileBytes(f.Name))
 		order.PutUint16(q, uint16(len(f.Name)))
 		copy(q[2:], f.Name)
 		order.PutUint64(q[2+len(f.Name):], uint64(f.Bytes))
