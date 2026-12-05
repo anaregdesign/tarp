@@ -315,6 +315,15 @@ func TestSnapshotValueAdmissionPrecedesDataReadAndCacheFill(t *testing.T) {
 				t.Fatalf("granted cache hit returned %d bytes, %v, DATA reads %d", len(got), err, dataReads.Load())
 			}
 			got[0] = 'x'
+			if got, err := snap.GetDataWithAdmission(t.Context(), []byte(key), admit); got != nil || err != refusal {
+				t.Fatalf("hot DATA refusal returned %d bytes, %v", len(got), err)
+			}
+			got, err = snap.GetDataWithAdmission(t.Context(), []byte(key), grant)
+			if err != nil || string(got) != value || dataReads.Load() != 1 {
+				t.Fatalf("granted DATA read with a hot cache returned %d bytes, %v, reads %d", len(got), err, dataReads.Load())
+			}
+			got[0] = 'x'
+			dataReads.Store(0)
 			db.state.Lock()
 			unmodified, _ := db.cache.Peek([]byte(key))
 			db.cache.Delete(key)
@@ -325,7 +334,7 @@ func TestSnapshotValueAdmissionPrecedesDataReadAndCacheFill(t *testing.T) {
 			if got, err := snap.GetContextWithAdmission(t.Context(), []byte(key), admit); got != nil || err != refusal {
 				t.Fatalf("cold refusal returned %d bytes, %v", len(got), err)
 			}
-			if samples != 2 || dataReads.Load() != 0 {
+			if samples != 3 || dataReads.Load() != 0 {
 				t.Fatalf("refusals invoked admission %d times and read DATA %d times", samples, dataReads.Load())
 			}
 
