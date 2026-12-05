@@ -51,6 +51,132 @@ func ExampleDB_Snapshot() {
 	// Output: snapshot v1, live v2
 }
 
+func TestSnapshotGetAppendContextReusesDestination(t *testing.T) {
+	db := openPublicDB(t, t.TempDir(), tarp.Options{})
+	key := []byte("key")
+	const value = "value"
+	if err := db.Put(key, []byte(value)); err != nil {
+		t.Fatal(err)
+	}
+	snap, err := db.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer snap.Close()
+
+	const prefix = "p:"
+	for _, tc := range []struct {
+		name     string
+		capacity int
+		reuse    bool
+	}{
+		{"ample", len(prefix) + len(value) + 4, true},
+		{"exact", len(prefix) + len(value), true},
+		{"insufficient", len(prefix) + len(value) - 1, false},
+		{"nil", 0, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var dst []byte
+			want := value
+			if tc.capacity > 0 {
+				dst = make([]byte, len(prefix), tc.capacity)
+				copy(dst, prefix)
+				want = prefix + value
+			}
+			got, err := snap.GetAppendContext(t.Context(), dst, key)
+			if err != nil || string(got) != want {
+				t.Fatalf("GetAppendContext = %q, %v; want %q", got, err, want)
+			}
+			if len(dst) > 0 && (&got[0] == &dst[0]) != tc.reuse {
+				t.Fatalf("destination reuse did not match available capacity")
+			}
+		})
+	}
+
+	scratch := make([]byte, 0, len(value))
+	got, err := snap.GetAppendContext(t.Context(), scratch, key)
+	if err != nil || string(got) != value {
+		t.Fatalf("first scratch read = %q, %v", got, err)
+	}
+	clear(got)
+	for _, read := range []func([]byte) ([]byte, error){
+		snap.Get,
+		func(key []byte) ([]byte, error) { return snap.GetContext(t.Context(), key) },
+	} {
+		owned, err := read(key)
+		if err != nil || string(owned) != value {
+			t.Fatalf("owned read = %q, %v", owned, err)
+		}
+		clear(owned)
+	}
+	if got, err := snap.GetAppendContext(t.Context(), got[:0], key); err != nil || string(got) != value {
+		t.Fatalf("scratch read after mutating owned results = %q, %v", got, err)
+	}
+}
+
+func TestSnapshotGetAppendContextEmptyAndErrors(t *testing.T) {
+	db := openPublicDB(t, t.TempDir(), tarp.Options{MaxRecordBytes: 256})
+	empty := []byte("empty")
+	if err := db.Put(empty, nil); err != nil {
+		t.Fatal(err)
+	}
+	snap, err := db.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer snap.Close()
+
+	const original = "prefix:unused"
+	backing := []byte(original)
+	dst := backing[:len("prefix:")]
+	ctx := t.Context()
+	got, err := snap.GetAppendContext(ctx, dst, empty)
+	if err != nil || string(got) != string(dst) || &got[0] != &dst[0] || string(backing) != original {
+		t.Fatalf("empty value with prefix = %q, %v (backing %q)", got, err, backing)
+	}
+	if got, err := snap.GetAppendContext(ctx, nil, empty); err != nil || got != nil {
+		t.Fatalf("empty value with nil destination = %v, %v", got, err)
+	}
+
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	checkError := func(snap *tarp.Snapshot, ctx context.Context, key []byte, want error) {
+		t.Helper()
+		got, err := snap.GetAppendContext(ctx, dst, key)
+		if got != nil || !errors.Is(err, want) || string(backing) != original {
+			t.Fatalf("GetAppendContext(%q) = %q, %v (backing %q); want %v", key, got, err, backing, want)
+		}
+	}
+	checkError(snap, ctx, []byte("missing"), tarp.ErrNotFound)
+	checkError(snap, ctx, nil, tarp.ErrEmptyKey)
+	checkError(snap, ctx, make([]byte, 256), tarp.ErrNotFound)
+	before := db.Stats().ValueCache
+	checkError(snap, canceled, empty, context.Canceled)
+	if after := db.Stats().ValueCache; after != before {
+		t.Fatalf("canceled append changed cache stats: before=%+v after=%+v", before, after)
+	}
+	got, err = snap.GetAppendContext(nil, dst, empty)
+	var op *tarp.OpError
+	if got != nil || !errors.As(err, &op) || op.Phase != "context" || op.Outcome != tarp.NotApplied ||
+		string(backing) != original {
+		t.Fatalf("nil context = %q, %v (backing %q)", got, err, backing)
+	}
+	if err := snap.Close(); err != nil {
+		t.Fatal(err)
+	}
+	checkError(snap, ctx, empty, tarp.ErrClosed)
+
+	open, err := db.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer open.Close()
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	checkError(open, ctx, empty, tarp.ErrClosed)
+}
+
 func TestSnapshotPointInTimeIsolationCompactionAndCacheIsolation(t *testing.T) {
 	for _, mode := range []tarp.IndexMode{tarp.IndexBTree, tarp.IndexMemory} {
 		t.Run(fmt.Sprintf("mode=%d", mode), func(t *testing.T) {
@@ -297,12 +423,18 @@ func TestSnapshotConcurrencyAndLifecycleSafety(t *testing.T) {
 				wg.Add(1)
 				go func(id int) {
 					defer wg.Done()
+					scratch := make([]byte, 0, len("val-00"))
 					for iter := range 20 {
 						k := []byte(fmt.Sprintf("key-%02d", (id*7+iter)%30))
 						want := fmt.Sprintf("val-%02d", (id*7+iter)%30)
 						got, err := sharedSnap.Get(k)
 						if err != nil || string(got) != want {
 							t.Errorf("sharedSnap.Get(%q) = %q, %v; want %q", k, got, err, want)
+							return
+						}
+						scratch, err = sharedSnap.GetAppendContext(ctx, scratch[:0], k)
+						if err != nil || string(scratch) != want {
+							t.Errorf("sharedSnap.GetAppendContext(%q) = %q, %v; want %q", k, scratch, err, want)
 							return
 						}
 						res, err := sharedSnap.BatchGet([][]byte{k, []byte("absent")})

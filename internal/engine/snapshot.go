@@ -127,7 +127,12 @@ func (s *Snapshot) Get(key []byte) ([]byte, error) {
 
 // GetContext allows ctx to cancel a wait for DATA repair of a captured value.
 func (s *Snapshot) GetContext(ctx context.Context, key []byte) ([]byte, error) {
-	return s.getContext(ctx, key, nil, true)
+	return s.getContext(ctx, key, nil, nil, true)
+}
+
+// GetAppendContext appends the captured value to caller-owned dst.
+func (s *Snapshot) GetAppendContext(ctx context.Context, dst, key []byte) ([]byte, error) {
+	return s.getContext(ctx, key, &dst, nil, true)
 }
 
 // GetContextWithAdmission gates an owned value on its pinned index width.
@@ -144,10 +149,11 @@ func (s *Snapshot) getAdmittedContext(ctx context.Context, key []byte, admit fun
 	if admit == nil {
 		return nil, operationError("get", "admission", fmt.Errorf("tarp: nil value admission callback"))
 	}
-	return s.getContext(ctx, key, admit, useCache)
+	return s.getContext(ctx, key, nil, admit, useCache)
 }
 
-func (s *Snapshot) getContext(ctx context.Context, key []byte, admit func(int64) error, useCache bool) ([]byte, error) {
+// A nil dst requests an owned result; a non-nil dst requests append, even to a nil slice.
+func (s *Snapshot) getContext(ctx context.Context, key []byte, dst *[]byte, admit func(int64) error, useCache bool) ([]byte, error) {
 	if err := s.acquire(); err != nil {
 		return nil, err
 	}
@@ -185,7 +191,7 @@ func (s *Snapshot) getContext(ctx context.Context, key []byte, admit func(int64)
 			if value, ok := db.cache.Get(key); ok {
 				countLookup(&db.stats.ValueCache.Hits)
 				db.state.Unlock()
-				return bytes.Clone(value), nil
+				return snapshotReadResult(value, dst, true), nil
 			}
 		}
 		if int64(len(key)) > db.opts.MaxRecordBytes-format.RecordHeaderBytes {
@@ -257,7 +263,7 @@ func (s *Snapshot) getContext(ctx context.Context, key []byte, admit func(int64)
 						db.poison(err)
 						return nil, operationError("get", "cache", err)
 					}
-					return bytes.Clone(value), nil
+					return snapshotReadResult(value, dst, true), nil
 				}
 			}
 			countLookup(&db.stats.ValueCache.Misses)
@@ -289,13 +295,22 @@ func (s *Snapshot) getContext(ctx context.Context, key []byte, admit func(int64)
 		db.state.Unlock()
 		return nil, err
 	}
-	if admit == nil && db.revision == s.revision {
+	cached := admit == nil && db.revision == s.revision
+	if cached {
 		db.cache.Put(k, value)
-		db.state.Unlock()
-		return bytes.Clone(value), nil
 	}
 	db.state.Unlock()
-	return value, nil
+	return snapshotReadResult(value, dst, cached), nil
+}
+
+func snapshotReadResult(value []byte, dst *[]byte, cached bool) []byte {
+	if dst != nil {
+		return append(*dst, value...)
+	}
+	if cached {
+		return bytes.Clone(value)
+	}
+	return value
 }
 
 // BatchGet reads keys from this snapshot in input order.

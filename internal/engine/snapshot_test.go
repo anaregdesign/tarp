@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/anaregdesign/tarp/internal/cache"
 	"github.com/anaregdesign/tarp/internal/storage"
 )
 
@@ -94,6 +95,117 @@ func TestSnapshotsShareDataMembershipAcrossRevisions(t *testing.T) {
 	}
 }
 
+func TestSnapshotGetAppendContextUsesValueCacheAndAllowsAliasing(t *testing.T) {
+	const budget = 2 * (cache.MetadataBytes + len("one") + len("value"))
+	db := newTestDBWithHooks(t, Options{ValueCacheBudgetBytes: int64(budget)}, nil, parkedMaintenance())
+	mustPut(t, db, "one", "value")
+	mustPut(t, db, "two", "other")
+	db.state.Lock()
+	db.cache.Delete("one")
+	db.state.Unlock()
+	snap, err := db.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer snap.Close()
+
+	backing := []byte("p:one  ")
+	appendOne := func() {
+		t.Helper()
+		copy(backing[2:], "one")
+		got, err := snap.GetAppendContext(t.Context(), backing[:2], backing[2:5])
+		if err != nil || string(got) != "p:value" || &got[0] != &backing[0] {
+			t.Fatalf("overlapping GetAppendContext = %q, %v", got, err)
+		}
+		clear(got[2:])
+	}
+	before := db.Stats().ValueCache
+	appendOne()
+	filled := db.Stats().ValueCache
+	if filled.Misses != before.Misses+1 || filled.UsedBytes != uint64(budget) {
+		t.Fatalf("cold append did not count and fill a cache miss: before=%+v after=%+v", before, filled)
+	}
+	wantValue(t, db, "two", "other") // Make "two" most recently used.
+	appendOne()
+	if after := db.Stats().ValueCache; after.Hits != filled.Hits+2 || after.Misses != filled.Misses {
+		t.Fatalf("hot append did not count a cache hit: before=%+v after=%+v", filled, after)
+	}
+	mustPut(t, db, "tri", "third") // Must evict "two", not "one".
+	before = db.Stats().ValueCache
+	wantValue(t, db, "one", "value")
+	if after := db.Stats().ValueCache; after.Hits != before.Hits+1 || after.Evictions != before.Evictions {
+		t.Fatalf("hot append did not update cache recency: before=%+v after=%+v", before, after)
+	}
+}
+
+func TestSnapshotGetAppendContextKeepsPinnedValueAcrossPublication(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	paused, resume := make(chan struct{}), make(chan struct{})
+	release := sync.OnceFunc(func() { close(resume) })
+	defer release()
+	var firstRead atomic.Bool
+	fs := &storage.IO{Hook: func(point string) error {
+		if point == "read:before" && firstRead.CompareAndSwap(false, true) {
+			close(paused)
+			select {
+			case <-resume:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		return nil
+	}}
+	db := newTestDBWithHooks(t, Options{}, fs, parkedMaintenance())
+	mustPut(t, db, "key", "old")
+	db.state.Lock()
+	db.cache.Delete("key")
+	db.state.Unlock()
+	snap, err := db.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer snap.Close()
+
+	type result struct {
+		value string
+		err   error
+	}
+	reader := make(chan result, 1)
+	go func() {
+		dst := []byte("p:   ")[:2]
+		value, err := snap.GetAppendContext(ctx, dst, []byte("key"))
+		reader <- result{string(value), err}
+	}()
+	select {
+	case <-paused:
+	case <-ctx.Done():
+		t.Fatal("snapshot did not reach its captured DATA")
+	}
+	mustPut(t, db, "key", "overwritten")
+	if err := db.Delete([]byte("key")); err != nil {
+		t.Fatal(err)
+	}
+	mustPut(t, db, "key", "reinserted")
+	if compacted, err := db.Compact(ctx); err != nil || compacted.PinnedRetiredDataBytes == 0 {
+		t.Fatalf("Compact did not retain captured DATA: %+v, %v", compacted, err)
+	}
+	before := db.Stats().ValueCache
+	release()
+	select {
+	case got := <-reader:
+		if got.value != "p:old" || got.err != nil {
+			t.Fatalf("append after publication = %q, %v", got.value, got.err)
+		}
+	case <-ctx.Done():
+		t.Fatal("snapshot did not finish its captured read")
+	}
+	if after := db.Stats().ValueCache; after != before {
+		t.Fatalf("aged append changed live cache: before=%+v after=%+v", before, after)
+	}
+	wantValue(t, db, "key", "reinserted")
+}
+
 // Done is first called when the point read joins the shared repair wait.
 type pointRepairWaitContext struct {
 	context.Context
@@ -150,13 +262,22 @@ func TestSnapshotGetContextLeavesSharedRepairAndReleasesPins(t *testing.T) {
 	defer snap.Close()
 	followerCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	waiting := &pointRepairWaitContext{Context: followerCtx, waiting: make(chan struct{})}
-	follower := make(chan result, 1)
-	go func() {
-		value, err := snap.GetContext(waiting, []byte("target"))
-		follower <- result{value, err}
-	}()
-	await(waiting.waiting)
+	backing := []byte("p:untouched")
+	readers := []func(context.Context) ([]byte, error){
+		func(ctx context.Context) ([]byte, error) { return snap.GetContext(ctx, []byte("target")) },
+		func(ctx context.Context) ([]byte, error) {
+			return snap.GetAppendContext(ctx, backing[:2], []byte("target"))
+		},
+	}
+	follower := make(chan result, len(readers))
+	for _, read := range readers {
+		waiting := &pointRepairWaitContext{Context: followerCtx, waiting: make(chan struct{})}
+		go func() {
+			value, err := read(waiting)
+			follower <- result{value, err}
+		}()
+		await(waiting.waiting)
+	}
 	if err := snap.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -164,13 +285,18 @@ func TestSnapshotGetContextLeavesSharedRepairAndReleasesPins(t *testing.T) {
 		t.Fatal("Close released the capture while a point read still used it")
 	}
 	cancel()
-	select {
-	case got := <-follower:
-		if got.value != nil || !errors.Is(got.err, context.Canceled) || errors.Is(got.err, ErrCommitUncertain) {
-			t.Fatalf("waiting GetContext returned %q, %v", got.value, got.err)
+	for range readers {
+		select {
+		case got := <-follower:
+			if got.value != nil || !errors.Is(got.err, context.Canceled) || errors.Is(got.err, ErrCommitUncertain) {
+				t.Fatalf("waiting point read returned %q, %v", got.value, got.err)
+			}
+		case <-ctx.Done():
+			t.Fatal("canceling a waiting point read did not release it")
 		}
-	case <-ctx.Done():
-		t.Fatal("canceling a waiting point read did not release it")
+	}
+	if string(backing) != "p:untouched" {
+		t.Fatalf("canceled append modified destination: %q", backing)
 	}
 	if db.store.HasDataRetentionPin(file) || file.References() != baseRefs+1 {
 		t.Fatalf("canceled read left capture ownership or changed the leader's reference count: %d", file.References())
@@ -188,6 +314,41 @@ func TestSnapshotGetContextLeavesSharedRepairAndReleasesPins(t *testing.T) {
 		t.Fatalf("renames = %d, references = %d; want 1, %d", renames.Load(), file.References(), baseRefs)
 	}
 	wantValue(t, db, "target", "original")
+}
+
+func TestSnapshotGetAppendContextRepairsDATAAndPreservesDstOnReadError(t *testing.T) {
+	readFailure := errors.New("injected read failure after verification")
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{{"repair", nil}, {"read-error", readFailure}} {
+		t.Run(tc.name, func(t *testing.T) {
+			fs := &storage.IO{Hook: func(point string) error {
+				if point == "read:after" {
+					return tc.err
+				}
+				return nil
+			}}
+			db := newTestDBWithHooks(t, Options{}, fs, parkedMaintenance())
+			damageProtectedReadFixture(t, db)
+			snap, err := db.Snapshot()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer snap.Close()
+			backing := []byte("p:untouched")
+			got, err := snap.GetAppendContext(t.Context(), backing[:2], []byte("target"))
+			if tc.err != nil {
+				var op *OpError
+				if got != nil || !errors.Is(err, tc.err) || !errors.As(err, &op) || op.Phase != "read" ||
+					string(backing) != "p:untouched" {
+					t.Fatalf("failed append = %q, %v (backing %q)", got, err, backing)
+				}
+			} else if err != nil || string(got) != "p:original" || &got[0] != &backing[0] {
+				t.Fatalf("repaired append = %q, %v", got, err)
+			}
+		})
+	}
 }
 
 func TestSnapshotGetContextPreservesRepairPublicationOutcome(t *testing.T) {
