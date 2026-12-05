@@ -66,3 +66,35 @@ func (db *DB) ApplyStagedWithInputLease(
 ) error {
 	return (*engine.DB)(db).ApplyStagedWithInputLease(ctx, mutations, maxInputBytes, acquire)
 }
+
+// StagedApplyLeases configures the independent encoded input and DATA leases.
+// Leave MaxInputBytes zero and AcquireInput nil to use ordinary spool limits.
+// When enabled, AcquireInput follows the ApplyStagedWithInputLease contract.
+// AcquireData receives a borrowed connection to the open database directory,
+// an encoded DATA byte upper bound (including segment headers), and a DATA
+// file count upper bound. Both bounds can include absent Deletes. The caller
+// can use the file count to account for allocation and rounding overhead.
+type StagedApplyLeases = engine.StagedApplyLeases
+
+// ApplyStagedWithLeases applies the same mutations as ApplyStaged with optional
+// caller-owned input and candidate DATA leases. For nonempty input, Tarp calls
+// AcquireData under the writer gate, before creating candidate DATA. It may
+// call it even if every Delete is absent. Use the borrowed directory connection
+// only for inspection during the callback. The callback must not use this DB
+// or wait for its shutdown, and should return promptly on cancellation. A
+// refusal returns a NotApplied OpError in phase "data-admission".
+//
+// A successful AcquireData returns a nonnil finish function. Tarp calls any
+// returned finish exactly once, including on acquisition error, after DATA is
+// published or cleanup has run. A true argument permits release. A false
+// argument transfers custody of the unresolved charge to the caller. Keep
+// the charge until OpenExisting successfully reopens the same database and
+// has either selected the DATA or durably removed the unselected files.
+// The finish callback must return promptly and must not wait for DB shutdown.
+//
+// This lease covers candidate DATA through publication or cleanup. Published
+// DATA, the index, catalog, CURRENT, and all other files have separate
+// capacity requirements. The spool and built-in free-space checks still apply.
+func (db *DB) ApplyStagedWithLeases(ctx context.Context, mutations iter.Seq2[StagedMutation, error], leases StagedApplyLeases) error {
+	return (*engine.DB)(db).ApplyStagedWithLeases(ctx, mutations, leases)
+}

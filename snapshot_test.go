@@ -522,6 +522,10 @@ func TestSnapshotValueAdmissionKeepsTheCapturedValue(t *testing.T) {
 	if err != nil || string(got) != "before" {
 		t.Fatalf("read after changing the owned value: %q, %v", got, err)
 	}
+	got, err = snap.GetDataWithAdmission(ctx, key, checkSize(6, grant))
+	if err != nil || string(got) != "before" {
+		t.Fatalf("DATA read after another publication: %q, %v", got, err)
+	}
 	got, err = snap.GetContextWithAdmission(ctx, empty, checkSize(0, grant))
 	if err != nil || len(got) != 0 {
 		t.Fatalf("empty value read: %v, %v", got, err)
@@ -538,8 +542,8 @@ func TestSnapshotValueAdmissionKeepsTheCapturedValue(t *testing.T) {
 	if got, err := snap.GetContextWithAdmission(ctx, []byte("missing"), checkSize(0, grant)); !errors.Is(err, tarp.ErrNotFound) || got != nil {
 		t.Fatalf("missing value read: %v, %v", got, err)
 	}
-	if samples != 4 {
-		t.Fatalf("admission ran %d times, want 4", samples)
+	if samples != 5 {
+		t.Fatalf("admission ran %d times, want 5", samples)
 	}
 	if got, err := snap.GetContextWithAdmission(ctx, key, checkSize(6, db.Close)); !errors.Is(err, tarp.ErrClosed) || got != nil {
 		t.Fatalf("admission closed the DB: %v, %v", got, err)

@@ -59,6 +59,14 @@ func (s *Snapshot) GetContextWithAdmission(ctx context.Context, key []byte, admi
 	return (*engine.Snapshot)(s).GetContextWithAdmission(ctx, key, admit)
 }
 
+// GetDataWithAdmission follows [Snapshot.GetContextWithAdmission]'s admission
+// and ownership contract and always verifies the captured DATA record. It
+// neither looks up nor fills the Value cache. Use it to validate stored bytes
+// even when the current revision has a cached value.
+func (s *Snapshot) GetDataWithAdmission(ctx context.Context, key []byte, admit func(valueBytes int64) error) ([]byte, error) {
+	return (*engine.Snapshot)(s).GetDataWithAdmission(ctx, key, admit)
+}
+
 // BatchGet reads keys from this snapshot in input order. It enforces
 // [MaxBatchGetEntries] and Options.MaxBatchGetValueBytes identically to [DB.BatchGet].
 func (s *Snapshot) BatchGet(keys [][]byte) ([]BatchResult, error) {

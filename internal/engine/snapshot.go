@@ -127,18 +127,27 @@ func (s *Snapshot) Get(key []byte) ([]byte, error) {
 
 // GetContext allows ctx to cancel a wait for DATA repair of a captured value.
 func (s *Snapshot) GetContext(ctx context.Context, key []byte) ([]byte, error) {
-	return s.getContext(ctx, key, nil)
+	return s.getContext(ctx, key, nil, true)
 }
 
 // GetContextWithAdmission gates an owned value on its pinned index width.
 func (s *Snapshot) GetContextWithAdmission(ctx context.Context, key []byte, admit func(int64) error) ([]byte, error) {
+	return s.getAdmittedContext(ctx, key, admit, true)
+}
+
+// GetDataWithAdmission bypasses the Value cache and checks the captured DATA.
+func (s *Snapshot) GetDataWithAdmission(ctx context.Context, key []byte, admit func(int64) error) ([]byte, error) {
+	return s.getAdmittedContext(ctx, key, admit, false)
+}
+
+func (s *Snapshot) getAdmittedContext(ctx context.Context, key []byte, admit func(int64) error, useCache bool) ([]byte, error) {
 	if admit == nil {
 		return nil, operationError("get", "admission", fmt.Errorf("tarp: nil value admission callback"))
 	}
-	return s.getContext(ctx, key, admit)
+	return s.getContext(ctx, key, admit, useCache)
 }
 
-func (s *Snapshot) getContext(ctx context.Context, key []byte, admit func(int64) error) ([]byte, error) {
+func (s *Snapshot) getContext(ctx context.Context, key []byte, admit func(int64) error, useCache bool) ([]byte, error) {
 	if err := s.acquire(); err != nil {
 		return nil, err
 	}
@@ -235,7 +244,7 @@ func (s *Snapshot) getContext(ctx context.Context, key []byte, admit func(int64)
 		}
 		dbAdmitted = true
 	}
-	if sameRevision {
+	if sameRevision && useCache {
 		db.state.Lock()
 		if db.revision == s.revision {
 			if admit != nil {

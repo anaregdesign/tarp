@@ -310,3 +310,100 @@ func TestApplyStagedWithInputLeaseRejectsInvalidLease(t *testing.T) {
 		})
 	}
 }
+
+func TestApplyStagedWithLeasesStagesDATAAfterAdmission(t *testing.T) {
+	refused := errors.New("DATA volume capacity exhausted")
+	for _, tc := range []struct {
+		name                    string
+		want                    error
+		cancel, empty, combined bool
+	}{
+		{name: "DATA only"},
+		{name: "independent input and DATA", combined: true},
+		{name: "lease refusal", want: refused},
+		{name: "cancellation after acquisition", want: context.Canceled, cancel: true},
+		{name: "empty stream", empty: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			dir := t.TempDir()
+			db := openPublicDB(t, dir, tarp.Options{MaxRecordBytes: 128, TargetSegmentBytes: 192})
+			value := strings.Repeat("x", 72)
+			input := func(yield func(tarp.StagedMutation, error) bool) {
+				if tc.empty || !yield(tarp.StagedMutation{Key: []byte("a"), Value: []byte(value)}, nil) {
+					return
+				}
+				yield(tarp.StagedMutation{Key: []byte("b"), Value: []byte(value)}, nil)
+			}
+			var expectedDir syscall.Stat_t
+			if err := syscall.Stat(dir, &expectedDir); err != nil {
+				t.Fatal(err)
+			}
+			acquires, finishes := 0, 0
+			inputHeld := false
+			leases := tarp.StagedApplyLeases{
+				AcquireData: func(_ context.Context, dir syscall.RawConn, bytes, files uint64) (func(bool), error) {
+					acquires++
+					if inputHeld != tc.combined {
+						t.Fatalf("input held during DATA acquisition = %t", inputHeld)
+					}
+					var actualDir syscall.Stat_t
+					var statErr error
+					if err := dir.Control(func(fd uintptr) { statErr = syscall.Fstat(int(fd), &actualDir) }); err != nil || statErr != nil ||
+						actualDir.Dev != expectedDir.Dev || actualDir.Ino != expectedDir.Ino {
+						t.Fatalf("DATA acquisition did not receive the target directory: %v, %v", err, statErr)
+					}
+					const wantBytes = 2 * (64 + 48 + 1 + 72)
+					if bytes != wantBytes || files != 2 {
+						t.Fatalf("DATA bound = %d bytes across %d files, want %d across 2", bytes, files, wantBytes)
+					}
+					if tc.cancel {
+						cancel()
+					}
+					finish := func(resolved bool) {
+						if !resolved || inputHeld {
+							t.Errorf("finished with resolved=%t and input held=%t", resolved, inputHeld)
+						}
+						if err := dir.Control(func(uintptr) { t.Error("DATA lease finished with borrowed directory still open") }); err == nil {
+							t.Error("DATA lease still has a valid directory connection")
+						}
+						finishes++
+					}
+					if tc.cancel {
+						return finish, nil
+					}
+					return finish, tc.want
+				},
+			}
+			if tc.combined {
+				leases.MaxInputBytes = 512
+				leases.AcquireInput = func(context.Context, syscall.RawConn, uint64) (func(), error) {
+					inputHeld = true
+					return func() { inputHeld = false }, nil
+				}
+			}
+			err := db.ApplyStagedWithLeases(ctx, input, leases)
+			if tc.empty {
+				if err != nil || acquires != 0 || finishes != 0 {
+					t.Fatalf("empty DATA acquisition = %d/%d, %v", acquires, finishes, err)
+				}
+				return
+			}
+			if acquires != 1 || finishes != 1 || !errors.Is(err, tc.want) {
+				t.Fatalf("DATA acquisition = %d/%d, %v; want %v", acquires, finishes, err, tc.want)
+			}
+			if tc.want != nil {
+				var op *tarp.OpError
+				if !errors.As(err, &op) || op.Outcome != tarp.NotApplied || op.Phase != "data-admission" {
+					t.Fatalf("lease refusal became a storage failure: %v", err)
+				}
+				assertStagedSequence(t, db, 0)
+				assertStagedValues(t, db, nil, "a", "b")
+				return
+			}
+			assertStagedSequence(t, db, 2)
+			assertStagedValues(t, db, map[string]string{"a": value, "b": value})
+		})
+	}
+}
