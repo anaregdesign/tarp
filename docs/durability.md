@@ -329,6 +329,28 @@ inputs do not consume a batch. `ReservedBatchesRemaining` reports the
 selected count on a healthy handle; zero still means enrolled. Refusals do
 not fall back to ordinary writes.
 
+`CheckMixedReserve(batches, shape)` checks capacity at the selected user
+sequence, including on a serving handle whose reserved prefix has ended.
+Supply a positive batch count and bounds for each batch: raw input count,
+combined encoded DATA bytes before eliding absent Deletes, maximum encoded
+key length and maximum encoded key-plus-value payload of any input. The
+byte bound can charge all inputs, including duplicates. The key and entry
+limits cover all raw inputs even when their records are folded away. A fit
+describes the next Full Open with the same effective options and intact
+DATA and provisions; `EligibleOnHandle` separately describes the current
+handle's mixed prefix. A healthy refusal still reports the selected limits
+and count; a closed or fenced handle reports no cut.
+
+The check takes no slot and does not verify media or ordinary free space.
+When sizing from a snapshot, match its sequence and keep application
+logical writes serialized through the decision that depends on the check.
+The report is not a reservation or authorization to use a later cut.
+An ordered checkpoint that preserves the user sequence also preserves the
+limits and count, and verifies any replacement DATA tail before selection.
+The check uses selected metadata even during an index remap. Ordered
+maintenance can still end this handle's eligibility; `ApplyReserved`
+rechecks eligibility and actual input under the writer gate.
+
 The writer syncs DATA and the unselected selector, atomically exchanges the
 selector names, then syncs the directory. One `CURRENT` therefore selects
 both the committed DATA cut and the reduced count. The exchange updates

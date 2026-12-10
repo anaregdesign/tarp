@@ -43,6 +43,10 @@ func (s *Store) CheckReserveLayout() error {
 	return nil
 }
 
+// CheckReservedHeadroom verifies the held DATA, sequence and generation
+// budgets. The caller owns the writer gate on an enrolled store.
+func (s *Store) CheckReservedHeadroom() error { return checkReserveHeadroom(s.Current) }
+
 func checkReserveHeadroom(f format.Frontier) error {
 	r := f.Reserve
 	if f.ActiveCommittedEndOffset > r.DataEnd ||

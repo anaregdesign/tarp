@@ -66,3 +66,25 @@ func TestApplyReservedNeverFallsBackToAnOrdinaryWrite(t *testing.T) {
 		t.Fatalf("ordinary Apply was affected by refusal: %v", err)
 	}
 }
+
+func TestCheckMixedReserveReportsUnenrolledAndClosed(t *testing.T) {
+	db, err := tarp.Open(filepath.Join(t.TempDir(), "db"), tarp.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	if err := db.Put([]byte("key"), []byte("value")); err != nil {
+		t.Fatal(err)
+	}
+	shape := tarp.MixedReserveShape{Inputs: 1, EncodedBytes: 56, MaxKeyBytes: 3, MaxEntryPayloadBytes: 8}
+	fit, err := db.CheckMixedReserve(1, shape)
+	if !errors.Is(err, tarp.ErrPublicationReserve) || fit != (tarp.MixedReserveFit{Sequence: 1}) {
+		t.Fatalf("unenrolled check: %+v, %v", fit, err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if fit, err := db.CheckMixedReserve(1, shape); !errors.Is(err, tarp.ErrClosed) || fit != (tarp.MixedReserveFit{}) {
+		t.Fatalf("closed check exposed a cut: %+v, %v", fit, err)
+	}
+}

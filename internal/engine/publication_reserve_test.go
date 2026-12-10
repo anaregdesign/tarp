@@ -2,12 +2,15 @@ package engine
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
 	"slices"
+	"sync"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/anaregdesign/tarp/internal/format"
 	"github.com/anaregdesign/tarp/internal/platform"
@@ -257,6 +260,11 @@ func TestReservedOverwriteOnlyStillRequiresFreshOpenAndExistingKeys(t *testing.T
 		})
 	}
 	before := db.store.Current
+	fit, err := db.CheckMixedReserve(1, MixedReserveShape{Inputs: 1, EncodedBytes: 64, MaxKeyBytes: 7, MaxEntryPayloadBytes: 16})
+	expectReservedWriteOutcome(t, err, ErrPublicationReserve, NotApplied)
+	if fit != (MixedReserveFit{Sequence: before.LastUserSequence, RemainingBatches: reservedWriteSlots, BatchBytes: reservedWriteBytes}) {
+		t.Fatalf("overwrite-only check: %+v", fit)
+	}
 	expectReservedWriteOutcome(t, apply("insert", false), ErrPublicationReserve, NotApplied)
 	expectReservedWriteOutcome(t, apply("remove", true), ErrPublicationReserve, NotApplied)
 	if db.store.Current != before {
@@ -270,6 +278,164 @@ func TestReservedOverwriteOnlyStillRequiresFreshOpenAndExistingKeys(t *testing.T
 	if db.store.Current != selected || selected.Reserve.Remaining != before.Reserve.Remaining-1 ||
 		selected.Reserve.BatchRecords != 0 {
 		t.Fatalf("overwrite-only contract changed: %+v -> %+v", before, selected)
+	}
+}
+
+func TestCheckMixedReserveFitsIndependentBoundsWithoutConsumingPrefix(t *testing.T) {
+	dir, opts := reservedWriteFixtureWithPlan(t, storage.PublicationReserve{Batches: 2, BatchBytes: 512, BatchRecords: 6})
+	opts.MaxRecordBytes = 384
+	db := openReservedWriteFixture(t, dir, opts, nil)
+	shape := MixedReserveShape{Inputs: 6, EncodedBytes: 512, MaxKeyBytes: 64, MaxEntryPayloadBytes: 384 - format.RecordHeaderBytes}
+	before := db.store.Current
+	want := MixedReserveFit{Sequence: before.LastUserSequence, RemainingBatches: 2, BatchBytes: 512, BatchRecords: 6, EligibleOnHandle: true}
+	if fit, err := db.CheckMixedReserve(2, shape); err != nil || fit != want {
+		t.Fatalf("exact fit: %+v, %v", fit, err)
+	}
+	for _, test := range []struct {
+		name  string
+		edit  func(*uint32, *MixedReserveShape)
+		cause error
+	}{
+		{"slots", func(n *uint32, _ *MixedReserveShape) { *n++ }, ErrPublicationReserve},
+		{"inputs", func(_ *uint32, s *MixedReserveShape) { s.Inputs++ }, ErrPublicationReserve},
+		{"encoded bytes", func(_ *uint32, s *MixedReserveShape) { s.EncodedBytes++ }, ErrPublicationReserve},
+		{"key", func(_ *uint32, s *MixedReserveShape) { s.MaxKeyBytes++ }, ErrRecoveryCapacity},
+		{"entry", func(_ *uint32, s *MixedReserveShape) { s.MaxEntryPayloadBytes++ }, ErrTooLarge},
+		{"entry overflow", func(_ *uint32, s *MixedReserveShape) { s.MaxEntryPayloadBytes = ^uint64(0) }, ErrTooLarge},
+		{"zero batches", func(n *uint32, _ *MixedReserveShape) { *n = 0 }, ErrInvalidOptions},
+		{"invalid payload", func(_ *uint32, s *MixedReserveShape) { s.MaxEntryPayloadBytes = s.MaxKeyBytes - 1 }, ErrInvalidOptions},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			n, over := uint32(2), shape
+			test.edit(&n, &over)
+			fit, err := db.CheckMixedReserve(n, over)
+			expectReservedWriteOutcome(t, err, test.cause, NotApplied)
+			if fit != want || db.store.Current != before {
+				t.Fatalf("refusal changed the selected reserve: %+v", fit)
+			}
+		})
+	}
+	for i := range 2 {
+		if err := db.ApplyReservedMixed(1, func(int) MixedOp {
+			return MixedOp{Key: []byte("replace"), Value: []byte{byte(i)}}
+		}); err != nil {
+			t.Fatalf("check ended reserved prefix: %v", err)
+		}
+	}
+	fit, err := db.CheckMixedReserve(1, shape)
+	expectReservedWriteOutcome(t, err, ErrPublicationReserve, NotApplied)
+	if fit.Sequence != before.LastUserSequence+2 || fit.RemainingBatches != 0 || fit.BatchRecords != 6 || fit.EligibleOnHandle {
+		t.Fatalf("exhaustion lost the mixed enrollment: %+v", fit)
+	}
+}
+
+func TestCheckMixedReserveUsesEffectiveValueCacheBudget(t *testing.T) {
+	dir, opts := reservedWriteFixtureWithPlan(t, storage.PublicationReserve{Batches: 2, BatchBytes: 512, BatchRecords: 6})
+	opts.ValueCacheBudgetBytes = 256
+	db := openReservedWriteFixture(t, dir, opts, nil)
+	// One record is limited by its cache charge, not by the selected DATA
+	// byte limit or MaxRecordBytes, even if a duplicate would fold it away.
+	shape := MixedReserveShape{Inputs: 2, EncodedBytes: 56, MaxKeyBytes: 8, MaxEntryPayloadBytes: 128}
+	if _, err := db.CheckMixedReserve(2, shape); err != nil {
+		t.Fatal(err)
+	}
+	shape.MaxEntryPayloadBytes++
+	_, err := db.CheckMixedReserve(2, shape)
+	var size *SizeError
+	if !errors.As(err, &size) || size.ValueCacheChargeBytes != 257 || size.RecordBytes >= uint64(opts.MaxRecordBytes) {
+		t.Fatalf("expected only the cache limit to refuse: %v", err)
+	}
+}
+
+func TestCheckMixedReserveUsesSelectedCutBeforeAndDuringLayoutRemap(t *testing.T) {
+	dir, opts := reservedWriteFixtureWithPlan(t, storage.PublicationReserve{Batches: 2, BatchBytes: 512, BatchRecords: 6})
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	remapping, resume := make(chan struct{}), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(resume) })
+	defer unblock()
+	db := openReservedWriteFixture(t, dir, opts, &storage.IO{Hook: func(point string) error {
+		if point == "compact.remap:after" {
+			select {
+			case <-remapping:
+			default:
+				close(remapping)
+				select {
+				case <-resume:
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			}
+		}
+		return nil
+	}})
+	shape := MixedReserveShape{Inputs: 6, EncodedBytes: 512, MaxKeyBytes: 64, MaxEntryPayloadBytes: 208}
+	check := func() MixedReserveFit {
+		t.Helper()
+		fit, err := db.CheckMixedReserve(2, shape)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return fit
+	}
+	snap, err := db.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldSeq := snap.Sequence()
+	if err := snap.Close(); err != nil {
+		t.Fatal(err)
+	}
+	fresh := check()
+	if fresh.Sequence != oldSeq || !fresh.EligibleOnHandle {
+		t.Fatalf("fresh check does not match its snapshot: %+v vs %d", fresh, oldSeq)
+	}
+	original := db.store.Current
+	large := string(bytes.Repeat([]byte("v"), 5000))
+	mustPut(t, db, "serving", large)
+	serving := check()
+	want := fresh
+	want.Sequence++
+	want.EligibleOnHandle = false
+	rolled := db.store.Current
+	if serving != want || serving.Sequence == oldSeq || rolled.ActiveID == original.ActiveID {
+		t.Fatalf("ordinary rollover did not preserve next-Full fit and invalidate the old cut: %+v", serving)
+	}
+	compacted := make(chan error, 1)
+	go func() {
+		_, err := db.CompactByKey(ctx)
+		compacted <- err
+	}()
+	select {
+	case <-remapping:
+	case err := <-compacted:
+		t.Fatalf("compaction did not publish a replacement before remapping: %v", err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	layout := Observe(db).Frontier()
+	if layout.ActiveID == rolled.ActiveID || layout.Reserve.DataEnd == rolled.Reserve.DataEnd ||
+		layout.PublicationGeneration <= rolled.PublicationGeneration || check() != serving {
+		t.Fatalf("same-sequence replacement changed the selected entitlement: %+v -> %+v", rolled, layout)
+	}
+	unblock()
+	if err := <-compacted; err != nil {
+		t.Fatal(err)
+	}
+	if check() != serving {
+		t.Fatal("completed remap changed the selected entitlement")
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db = openReservedWriteFixture(t, dir, opts, nil)
+	want.EligibleOnHandle = true
+	if fit := check(); fit != want || db.store.Current != layout {
+		t.Fatalf("Full selected a different cut or did not restore eligibility: %+v", fit)
+	}
+	wantValue(t, db, "serving", large)
+	if err := db.ApplyReservedMixed(1, func(int) MixedOp { return MixedOp{Key: []byte("remove"), Delete: true} }); err != nil {
+		t.Fatalf("reported next-Full fit is not usable: %v", err)
 	}
 }
 
@@ -475,6 +641,17 @@ func TestReservedMixedSelectionErrorsAdjudicateWithoutSpendingAnotherSlot(t *tes
 			if test.outcome == Unknown && !errors.Is(err, ErrCommitUncertain) {
 				t.Fatalf("uncertain exchange lost outcome category: %v", err)
 			}
+			shape := MixedReserveShape{Inputs: 2, EncodedBytes: 128, MaxKeyBytes: 7, MaxEntryPayloadBytes: 16}
+			fit, fitErr := db.CheckMixedReserve(1, shape)
+			if test.point == "index.prepare:before" {
+				if fitErr != nil || fit.Sequence != before.LastUserSequence ||
+					fit.RemainingBatches != before.Reserve.Remaining || fit.EligibleOnHandle {
+					t.Fatalf("definite index error lost next-Full fit: %+v, %v", fit, fitErr)
+				}
+			} else if fit != (MixedReserveFit{}) || !errors.Is(fitErr, ErrUnhealthy) ||
+				errors.Is(fitErr, ErrCommitUncertain) != (test.outcome == Unknown) {
+				t.Fatalf("fenced handle reported an authoritative cut: %+v, %v", fit, fitErr)
+			}
 			if test.point == "index.prepare:before" {
 				point = ""
 				expectReservedWriteOutcome(t, attempt("last", "remove"), ErrPublicationReserve, NotApplied)
@@ -487,6 +664,10 @@ func TestReservedMixedSelectionErrorsAdjudicateWithoutSpendingAnotherSlot(t *tes
 			db = openReservedWriteFixture(t, dir, opts, nil)
 			wantValue(t, db, "first", "added")
 			got := db.store.Current
+			fit, fitErr = db.CheckMixedReserve(1, shape)
+			if fitErr != nil || fit.Sequence != got.LastUserSequence || fit.RemainingBatches != got.Reserve.Remaining || !fit.EligibleOnHandle {
+				t.Fatalf("Full did not reestablish fit after the fault: %+v, %v", fit, fitErr)
+			}
 			if test.outcome == NotApplied {
 				if got != before {
 					t.Fatalf("NotApplied changed selection: %+v -> %+v", before, got)

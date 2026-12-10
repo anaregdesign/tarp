@@ -57,6 +57,88 @@ func (db *DB) ReservedBatchesRemaining() (uint32, error) {
 	return db.store.Current.Reserve.Remaining, nil
 }
 
+// MixedReserveShape bounds every requested batch. Inputs counts raw operations,
+// including duplicates. EncodedBytes includes each DATA record header and the
+// encoded key and value, after folding duplicates but before eliding absent
+// Deletes. Charging all raw operations' bytes instead is conservative.
+type MixedReserveShape struct {
+	Inputs               uint32
+	EncodedBytes         uint64
+	MaxKeyBytes          uint64 // Longest encoded key among all inputs.
+	MaxEntryPayloadBytes uint64 // Largest encoded key+value sum among all inputs, excluding the header.
+}
+
+// MixedReserveFit describes the selected allowance, independent of whether the
+// requested shape fits.
+type MixedReserveFit struct {
+	Sequence         uint64 // Last user sequence; layout-only publication does not change it.
+	RemainingBatches uint32
+	BatchBytes       uint32 // Zero when unenrolled.
+	BatchRecords     uint32 // Zero when unenrolled or overwrite-only.
+	EligibleOnHandle bool   // A mixed slot remains and this handle has not ended its reserved prefix.
+}
+
+func (db *DB) CheckMixedReserve(batches uint32, shape MixedReserveShape) (MixedReserveFit, error) {
+	const op = "check mixed reserve"
+	if err := db.admit(); err != nil {
+		return MixedReserveFit{}, reserveReadError(err)
+	}
+	defer db.done()
+	db.writer.Lock()
+	defer db.writer.Unlock()
+	if err := db.health(); err != nil {
+		return MixedReserveFit{}, reserveReadError(err)
+	}
+	f := db.store.Current
+	r := f.Reserve
+	fit := MixedReserveFit{
+		Sequence:         f.LastUserSequence,
+		RemainingBatches: r.Remaining,
+		BatchBytes:       r.BatchBytes,
+		BatchRecords:     r.BatchRecords,
+		EligibleOnHandle: r.BatchRecords != 0 && r.Remaining != 0 && !db.reserveMutated,
+	}
+	switch {
+	case !r.Enabled():
+		return fit, operationError(op, "enrollment", fmt.Errorf("%w: database is not enrolled", ErrPublicationReserve))
+	case r.BatchRecords == 0:
+		return fit, operationError(op, "enrollment", fmt.Errorf("%w: database is enrolled for existing-key replacements only", ErrPublicationReserve))
+	case batches == 0 || shape.Inputs == 0 || shape.EncodedBytes <= entrysize.RecordHeaderBytes ||
+		shape.MaxKeyBytes == 0 || shape.MaxEntryPayloadBytes < shape.MaxKeyBytes:
+		return fit, operationError(op, "shape", fmt.Errorf("%w: invalid batch count or mixed shape bounds", ErrInvalidOptions))
+	case batches > r.Remaining:
+		return fit, operationError(op, "allowance", fmt.Errorf("%w: need %d batches, have %d", ErrPublicationReserve, batches, r.Remaining))
+	case shape.Inputs > r.BatchRecords:
+		return fit, operationError(op, "shape", fmt.Errorf("%w: %d inputs per batch, limit %d", ErrPublicationReserve, shape.Inputs, r.BatchRecords))
+	case shape.EncodedBytes > uint64(r.BatchBytes):
+		return fit, operationError(op, "shape", fmt.Errorf("%w: %d encoded DATA bytes per batch, limit %d", ErrPublicationReserve, shape.EncodedBytes, r.BatchBytes))
+	case shape.MaxKeyBytes > f.Recovery.MaxKeyBytes:
+		return fit, operationError(op, "shape", fmt.Errorf("%w: encoded key uses %d bytes, limit %d",
+			ErrRecoveryCapacity, shape.MaxKeyBytes, f.Recovery.MaxKeyBytes))
+	}
+	// Both entry costs depend on the sum, even when the largest key and
+	// largest payload come from different inputs.
+	if size := db.opts.checkEntryLimits(shape.MaxKeyBytes, shape.MaxEntryPayloadBytes-shape.MaxKeyBytes); size != nil {
+		return fit, operationError(op, "shape", fmt.Errorf("entry payload bound: %w", size))
+	}
+	// Open verified the separate workspace for at least this many slots;
+	// publication only reduces that count. Check the selected DATA and counters
+	// without using the runtime pager or the in-progress compaction remap.
+	if err := db.store.CheckReservedHeadroom(); err != nil {
+		return fit, operationError(op, "allowance", err)
+	}
+	return fit, nil
+}
+
+func reserveReadError(err error) error {
+	// Preserve an uncertain fencing cause without assigning a publication
+	// outcome to this read.
+	if fault := operationFault(err); fault != nil && fault.Outcome == Unknown {
+		return errors.Join(err, ErrCommitUncertain)
+	}
+	return err
+}
+
 func (b PreparedMixedBatch) checkReserved() error {
 	db := b.db
 	if !db.store.ReservedPublicationEnabled() || db.reserveMutated {
