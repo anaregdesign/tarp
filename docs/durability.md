@@ -211,6 +211,14 @@ selector publication. A failed enrollment does not certify the database;
 if selection is uncertain, reopen with the same settings to resolve it.
 Only subsequent, already enrolled reopens get the allocation guarantee.
 
+Use `OpenEnrolledFull(ctx, dir, opts)` when startup must only reuse a
+selected enrollment. Unlike `OpenExisting`, it cannot enroll an initialized
+database even if a valid arena and ordinary free space are present. It
+requires the original directory lock, matching nonzero recovery limits, and
+usable arena backing before replay. Missing or mismatched enrollment and
+deficient backing are `ErrRecoveryCapacity`; normal open errors such as
+`ErrLocked`, `ErrCorrupt`, and `ErrIncompatibleOptions` still apply.
+
 **Limits and platform.** The profile requires amd64 or arm64 Linux and
 private local ext4 with 4 KiB blocks, initialized extents, `data=ordered`,
 `nodelalloc`, `noatime`, an existing journal, normal barriers, and honest

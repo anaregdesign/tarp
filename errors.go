@@ -31,8 +31,8 @@ var (
 	ErrUnsupportedPlatform = engine.ErrUnsupportedPlatform
 	// ErrNoSpace reports insufficient storage space or an exhausted quota.
 	ErrNoSpace = engine.ErrNoSpace
-	// ErrRecoveryCapacity reports an unprovisioned or exhausted protected
-	// recovery arena or a cut or write outside its configured workload limits.
+	// ErrRecoveryCapacity reports missing or mismatched Full enrollment, an
+	// unprovisioned or exhausted arena, or a cut or write outside its limits.
 	ErrRecoveryCapacity = engine.ErrRecoveryCapacity
 	// ErrPublicationReserve reports unavailable reserved publication capacity
 	// or an operation outside the reserved publication profile.

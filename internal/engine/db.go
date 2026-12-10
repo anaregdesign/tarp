@@ -99,7 +99,11 @@ func Open(dir string, opts Options) (*DB, error) {
 
 // OpenContext optionally requires an initialized database.
 func OpenContext(ctx context.Context, dir string, opts Options, existingOnly bool) (*DB, error) {
-	return openDB(ctx, dir, opts, existingOnly, nil, nil)
+	return openDB(ctx, dir, opts, existingOnly, false, nil, nil)
+}
+
+func OpenEnrolledFull(ctx context.Context, dir string, opts Options) (*DB, error) {
+	return openDB(ctx, dir, opts, true, true, nil, nil)
 }
 
 // OpenWithIO attaches storage event hooks before recovery and worker startup.
@@ -109,10 +113,10 @@ func OpenWithIO(dir string, opts Options, fs *storage.IO) (*DB, error) {
 
 // OpenWithHooks attaches engine and storage hooks before the first worker pass.
 func OpenWithHooks(dir string, opts Options, fs *storage.IO, hooks *Hooks) (*DB, error) {
-	return openDB(context.Background(), dir, opts, false, fs, hooks)
+	return openDB(context.Background(), dir, opts, false, false, fs, hooks)
 }
 
-func openDB(ctx context.Context, dir string, opts Options, existingOnly bool, fs *storage.IO, hooks *Hooks) (*DB, error) {
+func openDB(ctx context.Context, dir string, opts Options, existingOnly, requireRecovery bool, fs *storage.IO, hooks *Hooks) (*DB, error) {
 	if ctx == nil {
 		return nil, validContextError("open")
 	}
@@ -123,7 +127,10 @@ func openDB(ctx context.Context, dir string, opts Options, existingOnly bool, fs
 	if err != nil {
 		return nil, err
 	}
-	s, keys, err := openStore(ctx, dir, opts, existingOnly, fs, false)
+	if requireRecovery && !opts.RecoveryCapacity.Enabled() {
+		return nil, operationError("open", "options", fmt.Errorf("%w: supply the selected RecoveryCapacity limits", ErrRecoveryCapacity))
+	}
+	s, keys, err := openStore(ctx, dir, opts, existingOnly, fs, requireRecovery)
 	if err != nil {
 		return nil, operationError("open", "recovery", err)
 	}

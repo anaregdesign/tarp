@@ -28,6 +28,9 @@ func ProvisionPublicationReserve(ctx context.Context, dir string, opts Options, 
 	}
 	s, keys, err := openStore(ctx, dir, opts, true, nil, true)
 	if err != nil {
+		if errors.Is(err, storage.ErrRecoveryEnrollmentRequired) {
+			err = fmt.Errorf("%w: %w", ErrPublicationReserve, err)
+		}
 		return operationError(op, "recovery", err)
 	}
 	err = s.ProvisionPublicationReserve(ctx, reserve)

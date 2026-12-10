@@ -258,7 +258,11 @@ func lockStore(ctx context.Context, dir string, cfg Config, existingOnly bool, f
 	} else if err != nil {
 		return nil, err
 	}
-	lock, err := platform.Lock(absolute)
+	lockDirectory := platform.Lock
+	if cfg.RequireRecoveryEnrollment {
+		lockDirectory = platform.LockExisting
+	}
+	lock, err := lockDirectory(absolute)
 	if err != nil {
 		return nil, err
 	}
@@ -283,6 +287,7 @@ func lockStore(ctx context.Context, dir string, cfg Config, existingOnly bool, f
 // OpenIndexed constructs the backend under the directory lock. On success
 // the caller owns both objects and must close the backend before the store.
 func OpenIndexed(ctx context.Context, dir string, cfg Config, existingOnly bool, fs *IO, newIndex func(*Store) (index.Backend, error), load IndexImporter, fast ...FastIndexImporter) (_ *Store, _ index.Backend, result error) {
+	existingOnly = existingOnly || cfg.RequireRecoveryEnrollment
 	s, err := lockStore(ctx, dir, cfg, existingOnly, fs)
 	if err != nil {
 		return nil, nil, err
@@ -320,7 +325,7 @@ func OpenIndexed(ctx context.Context, dir string, cfg Config, existingOnly bool,
 		return nil, nil, &os.PathError{Op: "open", Path: filepath.Join(s.Dir, "CURRENT"), Err: os.ErrNotExist}
 	}
 	if cfg.RequireRecoveryEnrollment && !s.Current.Recovery.Enabled() {
-		return nil, nil, reserveRefusal("existing Full enrollment required")
+		return nil, nil, fault("recovery.capacity", publication.NotApplied, false, ErrRecoveryEnrollmentRequired)
 	}
 	if err := s.openRecoveryArena(ctx, hasArena); err != nil {
 		return nil, nil, err
@@ -408,8 +413,10 @@ func OpenIndexed(ctx context.Context, dir string, cfg Config, existingOnly bool,
 		if err := s.recover(ctx, image, listing, keys); err != nil {
 			return nil, nil, err
 		}
-		if err := s.enrollRecovery(); err != nil {
-			return nil, nil, err
+		if !cfg.RequireRecoveryEnrollment {
+			if err := s.enrollRecovery(); err != nil {
+				return nil, nil, err
+			}
 		}
 	}
 	s.recoveryInfo = report

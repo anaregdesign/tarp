@@ -16,6 +16,7 @@ import (
 const recoveryArenaName = ".tarp-recovery"
 
 var ErrRecoveryCapacity = platform.ErrRecoveryCapacity
+var ErrRecoveryEnrollmentRequired = fmt.Errorf("%w: existing Full enrollment required", ErrRecoveryCapacity)
 
 // RecoveryCapacity bounds capacity-protected B+tree Full recovery. Both
 // bounds are required when enabled. A zero value disables the profile.

@@ -78,8 +78,11 @@ path. An absent or empty directory matches `fs.ErrNotExist`. Use
 `OpenContext(ctx, dir, opts)` for cancellable recovery with the usual
 create-or-open behavior. After either function returns a DB, its lifetime is
 controlled by `Close`. For typed access, use `Bind` on that DB.
+`OpenEnrolledFull(ctx, dir, opts)` additionally requires an already selected
+[Full recovery enrollment](docs/durability.md#capacity-protected-full-recovery-on-ext4);
+it never selects one during startup.
 
-**Every successful `Open` starts automatic incremental compaction.** An unrecognized
+Ordinary opens start automatic incremental compaction. An unrecognized
 outer signature in CURRENT or BACKUP returns `ErrUnsupportedFormat`. Opening
 such a database preserves its files. Restoring such a backup leaves the
 destination unpublished.

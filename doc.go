@@ -7,9 +7,10 @@
 //
 // Use [Open] with Options{} to create or reopen a database with the defaults.
 // Use [OpenContext] to bound startup recovery or [OpenExisting] when a missing
-// database should fail startup. The owner calls [DB.Close] to release the
-// directory. The default index is a paged B+tree with a 128 MiB working-memory
-// budget. [IndexMemory] keeps all key locations in an in-memory hash index.
+// database should fail startup. Use [OpenEnrolledFull] to require an already
+// selected Full recovery enrollment without publishing one. The owner calls
+// [DB.Close] to release the directory. The default index is a paged B+tree with
+// a 128 MiB working-memory budget. [IndexMemory] keeps all key locations in an in-memory hash index.
 // Both modes use the value cache.
 //
 // The byte API accepts nonempty keys and arbitrary values, including empty
