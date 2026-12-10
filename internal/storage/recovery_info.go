@@ -28,6 +28,7 @@ const (
 	RecoveryOptionLimits       RecoveryReason = "option_limits"
 	RecoveryFullValidation     RecoveryReason = "full_validation"
 	RecoveryEagerIndex         RecoveryReason = "eager_index"
+	RecoveryProtectedReplay    RecoveryReason = "protected_replay"
 )
 
 type RecoveryInfo struct {

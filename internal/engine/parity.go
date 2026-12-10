@@ -37,6 +37,10 @@ func (db *DB) startMaintenance() {
 	// Each worker can notify the other. Initialize both sets of channels
 	// before either worker can send to an uninitialized receiver.
 	db.startCleaner()
+	if db.store.ProtectedRecovery() {
+		close(w.done)
+		return
+	}
 	catalogDone := make(chan struct{})
 	go func() {
 		defer close(catalogDone)

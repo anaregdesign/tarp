@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 
 	"github.com/anaregdesign/tarp/internal/index"
+	"github.com/anaregdesign/tarp/internal/platform"
 )
 
 type tree struct {
@@ -30,7 +31,16 @@ type tree struct {
 
 // NewIn puts all disk workspace for the derived index on the chosen filesystem.
 func NewIn(dir string, budget int64) (index.Backend, error) {
-	p, err := newPager(dir, budget)
+	return newTree(dir, budget, nil)
+}
+
+// NewWithScratch backs the runtime pager and its private files with an arena.
+func NewWithScratch(budget int64, open func() (platform.ScratchFile, error)) (index.Backend, error) {
+	return newTree("", budget, open)
+}
+
+func newTree(dir string, budget int64, open func() (platform.ScratchFile, error)) (index.Backend, error) {
+	p, err := newPager(dir, budget, open)
 	if err != nil {
 		return nil, err
 	}

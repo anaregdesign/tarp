@@ -18,7 +18,8 @@ type IndexMode = engine.IndexMode
 
 const (
 	// IndexBTree is the zero value. It keeps DATA record addresses in B+tree
-	// pages. A clean Close persists or reuses an index checkpoint.
+	// pages. Outside the protected recovery profile, a clean Close persists
+	// or reuses an index checkpoint.
 	IndexBTree = engine.IndexBTree
 	// IndexMemory keeps all key locations in memory.
 	IndexMemory = engine.IndexMemory
@@ -67,7 +68,17 @@ type Options struct {
 	MaxBatchGetValueBytes int64
 	// CommitTelemetry collects bounded foreground commit phase timings for CommitStats.
 	CommitTelemetry bool
+	// RecoveryCapacity enrolls a Full, IndexBTree database with a fully written
+	// .tarp-recovery file on supported Linux ext4. Supply the same limits on
+	// subsequent opens. It protects recovery and Close, not new writes.
+	// See the durability contract for provisioning and maintenance behavior.
+	RecoveryCapacity RecoveryCapacity
 }
+
+// RecoveryCapacity sets the maximum lifetime user sequence and the maximum
+// encoded key length eligible for capacity-protected Full replay. ArenaBytes
+// returns the minimum provisioned arena length for the two bounds.
+type RecoveryCapacity = storage.RecoveryCapacity
 
 // RestoreLimits returns the limits used to verify live records for restore.
 func (o Options) RestoreLimits() RestoreLimits {

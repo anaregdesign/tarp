@@ -22,7 +22,7 @@ const pageCharge = pageSize + 192
 // countedFile measures logical file lengths (including holes), rather than
 // inferring host-device writes from a scratch file's apparent size.
 type countedFile struct {
-	*os.File
+	platform.ScratchFile
 	size        int64
 	total, peak *atomic.Int64
 }
@@ -40,31 +40,31 @@ func (f *countedFile) resize(size int64) {
 	}
 }
 func (f *countedFile) Write(b []byte) (int, error) {
-	n, err := f.File.Write(b)
+	n, err := f.ScratchFile.Write(b)
 	f.resize(f.size + int64(n))
 	return n, err
 }
 func (f *countedFile) WriteAt(b []byte, off int64) (int, error) {
-	n, err := f.File.WriteAt(b, off)
+	n, err := f.ScratchFile.WriteAt(b, off)
 	if n > 0 && off+int64(n) > f.size {
 		f.resize(off + int64(n))
 	}
 	return n, err
 }
 func (f *countedFile) Truncate(size int64) error {
-	if err := f.File.Truncate(size); err != nil {
+	if err := f.ScratchFile.Truncate(size); err != nil {
 		return err
 	}
 	f.resize(size)
 	return nil
 }
-func (f *countedFile) Close() error { err := f.File.Close(); f.resize(0); return err }
+func (f *countedFile) Close() error { err := f.ScratchFile.Close(); f.resize(0); return err }
 func (s *pager) temp() (*countedFile, error) {
-	file, err := platform.OpenScratch(s.dir, "tarp-index-*")
+	file, err := s.openScratch()
 	if err != nil {
 		return nil, err
 	}
-	return &countedFile{File: file, total: &s.scratchBytes, peak: &s.scratchPeak}, nil
+	return &countedFile{ScratchFile: file, total: &s.scratchBytes, peak: &s.scratchPeak}, nil
 }
 
 type cachedPage struct {
@@ -87,6 +87,7 @@ type pager struct {
 	baseCloser                io.Closer
 	basePages                 uint64
 	dir                       string
+	openScratch               func() (platform.ScratchFile, error)
 	capacity                  int
 	cache                     map[uint64]*list.Element
 	branches, ordinary        list.List
@@ -103,7 +104,7 @@ type pager struct {
 	freeBytes int64
 }
 
-func newPager(dir string, budget int64) (*pager, error) {
+func newPager(dir string, budget int64, openScratch func() (platform.ScratchFile, error)) (*pager, error) {
 	if budget == 0 {
 		budget = DefaultBudget
 	}
@@ -111,7 +112,10 @@ func newPager(dir string, budget int64) (*pager, error) {
 		return nil, fmt.Errorf("btree: index budget %d below %d", budget, MinBudget)
 	}
 	// Reserve half for descent/encoding, rollback and scratch buffers.
-	s := &pager{budget: budget, dir: dir, capacity: int(budget / 2 / pageCharge), cache: make(map[uint64]*list.Element)}
+	if openScratch == nil {
+		openScratch = func() (platform.ScratchFile, error) { return platform.OpenScratch(dir, "tarp-index-*") }
+	}
+	s := &pager{budget: budget, dir: dir, openScratch: openScratch, capacity: int(budget / 2 / pageCharge), cache: make(map[uint64]*list.Element)}
 	f, err := s.temp()
 	if err != nil {
 		return nil, err

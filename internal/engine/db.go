@@ -15,6 +15,7 @@ import (
 	"github.com/anaregdesign/tarp/internal/entrysize"
 	"github.com/anaregdesign/tarp/internal/format"
 	"github.com/anaregdesign/tarp/internal/index"
+	"github.com/anaregdesign/tarp/internal/index/btree"
 	"github.com/anaregdesign/tarp/internal/platform"
 	"github.com/anaregdesign/tarp/internal/storage"
 )
@@ -120,8 +121,15 @@ func openDB(ctx context.Context, dir string, opts Options, existingOnly bool, fs
 	if err != nil {
 		return nil, err
 	}
-	cfg := storage.Config{IndexedOpen: opts.OpenValidation == Indexed, ValueCacheBudgetBytes: opts.ValueCacheBudgetBytes, MaxRecordBytes: opts.MaxRecordBytes, TargetSegmentBytes: opts.TargetSegmentBytes, Handles: opts.ReadFileHandles}
+	cfg := storage.Config{
+		IndexedOpen: opts.OpenValidation == Indexed, ValueCacheBudgetBytes: opts.ValueCacheBudgetBytes,
+		MaxRecordBytes: opts.MaxRecordBytes, TargetSegmentBytes: opts.TargetSegmentBytes, Handles: opts.ReadFileHandles,
+		RecoveryCapacity: opts.RecoveryCapacity,
+	}
 	s, keys, err := storage.OpenIndexed(ctx, dir, cfg, existingOnly, fs, func(s *storage.Store) (index.Backend, error) {
+		if open := s.RecoveryScratch(); open != nil {
+			return btree.NewWithScratch(opts.BTreeMemoryBudgetBytes/2, open)
+		}
 		return openIndex(s, opts.IndexMode, opts.BTreeMemoryBudgetBytes/2)
 	}, opts.importCheckpoint, opts.fastCheckpointImporter())
 	if err != nil {
@@ -145,9 +153,8 @@ func openDB(ctx context.Context, dir string, opts Options, existingOnly bool, fs
 	db.stats.LiveKeys = uint64(keys.Count())
 	db.initDataStats()
 	s.ReaderRetainsData = db.readSegments.retains
-	// Finish opening a fresh, empty database once initialization has published
-	// CURRENT. Only recovery has a cancellable index to hand off to the worker.
-	if err := ctx.Err(); err != nil && !s.Created {
+	// Finish Open once it has durably initialized or enrolled the directory.
+	if err := ctx.Err(); err != nil && !s.Created && !s.EnrolledRecovery {
 		return nil, operationError("open", "recovery", errors.Join(err, keys.Close(), s.Close()))
 	}
 	db.startMaintenance()
@@ -561,13 +568,15 @@ func (db *DB) Close() error {
 	<-db.cleaner.done
 	<-db.parity.done
 	var checkpointErr error
-	if db.opts.IndexMode == IndexBTree && db.health() == nil {
-		checkpointErr = db.checkpointIndex(context.Background(), "checkpoint index", false, true)
-	}
 	var parityErr error
-	if db.health() == nil {
-		if err := db.protectSealed(context.Background(), nil); err != nil {
-			parityErr = operationError("close", "protect parity", err)
+	if !db.store.ProtectedRecovery() {
+		if db.opts.IndexMode == IndexBTree && db.health() == nil {
+			checkpointErr = db.checkpointIndex(context.Background(), "checkpoint index", false, true)
+		}
+		if db.health() == nil {
+			if err := db.protectSealed(context.Background(), nil); err != nil {
+				parityErr = operationError("close", "protect parity", err)
+			}
 		}
 	}
 	db.releaseCleanerCandidates()

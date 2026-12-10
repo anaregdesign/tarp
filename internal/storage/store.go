@@ -34,6 +34,7 @@ type Config struct {
 	ValueCacheBudgetBytes, MaxRecordBytes, TargetSegmentBytes int64
 	Handles                                                   int
 	IndexedOpen                                               bool
+	RecoveryCapacity                                          RecoveryCapacity
 }
 
 // LiveRecordSizes measures the largest encoded record and value-cache charge among live keys.
@@ -151,8 +152,11 @@ type Store struct {
 	orderedSnapshot       bool // current snapshot prefix is globally key ordered
 	fences                fenceCache
 	cleanWorkspaceOnClose bool
+	recoveryArena         *platform.RecoveryArena
 	// Created reports that this Open published the initial CURRENT.
 	Created bool
+	// EnrolledRecovery reports that this Open published limits for an existing database.
+	EnrolledRecovery bool
 	// IndexCheckpointValidated records a successful import or publication. A
 	// reusable checkpoint must also match the current catalog and user sequence.
 	IndexCheckpointValidated bool
@@ -246,7 +250,7 @@ func lockStore(ctx context.Context, dir string, cfg Config, existingOnly bool, f
 	// Only initialization may create LOCK. Restore publishes one with the
 	// frontier, and an initialized directory must retain that stable inode.
 	if _, err := os.Lstat(filepath.Join(absolute, "LOCK")); errors.Is(err, os.ErrNotExist) {
-		if err := checkUninitializedDir(absolute, existingOnly); err != nil {
+		if err := checkUninitializedDir(absolute, existingOnly, cfg.RecoveryCapacity.Enabled()); err != nil {
 			return nil, err
 		}
 	} else if err != nil {
@@ -295,20 +299,11 @@ func OpenIndexed(ctx context.Context, dir string, cfg Config, existingOnly bool,
 		return nil, nil, err
 	}
 	var image *Image
-	fresh := len(entries) == 1 && entries[0].Name() == "LOCK"
+	hasArena := slices.ContainsFunc(entries, func(e os.DirEntry) bool { return e.Name() == recoveryArenaName })
+	fresh := len(entries) == 1 && entries[0].Name() == "LOCK" ||
+		hasArena && len(entries) == 2 && slices.ContainsFunc(entries, func(e os.DirEntry) bool { return e.Name() == "LOCK" })
 	var listing directoryListing
-	if fresh {
-		if existingOnly {
-			return nil, nil, &os.PathError{Op: "open", Path: filepath.Join(s.Dir, "CURRENT"), Err: os.ErrNotExist}
-		}
-		if err := fs.SyncDir(filepath.Dir(s.Dir), "init.parent.sync"); err != nil {
-			return nil, nil, err
-		}
-		if err := s.initialize(); err != nil {
-			return nil, nil, err
-		}
-		s.Created = true
-	} else {
+	if !fresh {
 		image, err = readImage(ctx, s.Dir)
 		if err != nil {
 			return nil, nil, err
@@ -318,9 +313,25 @@ func OpenIndexed(ctx context.Context, dir string, cfg Config, existingOnly bool,
 		}
 		s.Current = image.Current
 		s.nextID = max(s.nextID, image.Catalog.Index.ID)
+	} else if existingOnly {
+		return nil, nil, &os.PathError{Op: "open", Path: filepath.Join(s.Dir, "CURRENT"), Err: os.ErrNotExist}
+	}
+	if err := s.openRecoveryArena(ctx, hasArena); err != nil {
+		return nil, nil, err
+	}
+	if !fresh {
 		if err := s.inspectNames(ctx, entries, &listing); err != nil {
 			return nil, nil, err
 		}
+	}
+	if fresh {
+		if err := fs.SyncDir(filepath.Dir(s.Dir), "init.parent.sync"); err != nil {
+			return nil, nil, err
+		}
+		if err := s.initialize(); err != nil {
+			return nil, nil, err
+		}
+		s.Created = true
 	}
 	// Until the DATA and limits pass validation, remove only a workspace
 	// created by this Open. An incompatible Open preserves prior remnants.
@@ -335,7 +346,9 @@ func OpenIndexed(ctx context.Context, dir string, cfg Config, existingOnly bool,
 		report.LastUserSequence = image.Current.LastUserSequence
 		checkpoint := image.Catalog.Index
 		report.CheckpointID, report.CoveredSequence = checkpoint.ID, checkpoint.CoveredSequence
-		if checkpoint.ID == 0 {
+		if s.ProtectedRecovery() {
+			report.Reason = RecoveryProtectedReplay
+		} else if checkpoint.ID == 0 {
 			report.Reason = RecoveryNoCheckpoint
 		} else {
 			report.Reason = RecoveryCheckpointUnusable
@@ -389,6 +402,9 @@ func OpenIndexed(ctx context.Context, dir string, cfg Config, existingOnly bool,
 		if err := s.recover(ctx, image, listing, keys); err != nil {
 			return nil, nil, err
 		}
+		if err := s.enrollRecovery(); err != nil {
+			return nil, nil, err
+		}
 	}
 	s.recoveryInfo = report
 	return s, keys, nil
@@ -405,6 +421,8 @@ func (s *Store) recover(ctx context.Context, image *Image, listing directoryList
 		if !s.Config.IndexedOpen {
 			order = &snapshotOrderCheck{fences: &s.fences}
 		}
+		image.replayScratch = s.RecoveryScratch()
+		image.recoveryCapacity = s.Config.RecoveryCapacity
 		err = image.rebuildIndex(ctx, keys, order)
 	}
 	if err != nil {
@@ -458,13 +476,20 @@ func (s *Store) recover(ctx context.Context, image *Image, listing directoryList
 
 // Only create-or-open may initialize an empty directory. A concurrent
 // initializer may have added LOCK since the caller's preflight.
-func checkUninitializedDir(dir string, existingOnly bool) error {
+func checkUninitializedDir(dir string, existingOnly, protected bool) error {
 	names, err := os.ReadDir(dir)
 	if err != nil {
 		return err
 	}
-	if len(names) == 0 {
+	arenaOnly := len(names) == 1 && names[0].Name() == recoveryArenaName
+	if len(names) == 0 || arenaOnly {
 		if !existingOnly {
+			if protected && !arenaOnly {
+				return fmt.Errorf("%w: missing %s", ErrRecoveryCapacity, recoveryArenaName)
+			}
+			if arenaOnly && !protected {
+				return fmt.Errorf("%w: %s requires Options.RecoveryCapacity", ErrRecoveryCapacity, recoveryArenaName)
+			}
 			return nil
 		}
 		return &os.PathError{Op: "open", Path: filepath.Join(dir, "CURRENT"), Err: os.ErrNotExist}
@@ -642,7 +667,7 @@ func (s *Store) checkSequence(count int) error {
 	if s.Current.LastUserSequence > math.MaxUint64-uint64(count) || s.Current.PublicationGeneration == math.MaxUint64 {
 		return fault("commit.sequence", publication.NotApplied, false, errors.New("storage: sequence or publication generation exhausted"))
 	}
-	return nil
+	return s.Config.RecoveryCapacity.checkSequence(s.Current.LastUserSequence + uint64(count))
 }
 
 func (s *Store) Append(kind uint8, key, value []byte, healthy func() error) (Location, error) {
@@ -652,6 +677,9 @@ func (s *Store) Append(kind uint8, key, value []byte, healthy func() error) (Loc
 // AppendPrepared supplies the final record location before the first DATA write.
 func (s *Store) AppendPrepared(kind uint8, key, value []byte, healthy func() error, prepare func(Location) error, attempt *commitstats.Attempt) (Location, error) {
 	if err := s.checkSequence(1); err != nil {
+		return Location{}, err
+	}
+	if err := s.Config.RecoveryCapacity.checkKeyBytes(len(key)); err != nil {
 		return Location{}, err
 	}
 	sequence := s.Current.LastUserSequence + 1
@@ -713,6 +741,9 @@ func (s *Store) appendBatchRecords(count int, recordAt func(int) MixedEntry, hea
 	var size int64
 	for i := range count {
 		e := recordAt(i)
+		if err := s.Config.RecoveryCapacity.checkKeyBytes(len(e.Key)); err != nil {
+			return nil, err
+		}
 		n := entrysize.RecordBytes(int64(len(e.Key)), int64(len(e.Value)))
 		locations[i] = Location{RecordOffset: size, RecordBytes: n, ValueBytes: int64(len(e.Value)), Sequence: s.Current.LastUserSequence + uint64(i) + 1}
 		size += n
@@ -892,13 +923,21 @@ func (s *Store) inspectNames(ctx context.Context, entries []os.DirEntry, listing
 			}
 			continue
 		}
+		kind, rest, _ := strings.Cut(name, "-")
+		if kind == "INDEX" && (s.ProtectedRecovery() || s.Current.Recovery.Enabled()) {
+			// Keep the IDs reserved without opening or retiring optional
+			// INDEX objects or needing to discover their ancestors.
+			if id, ok := parseObjectID(rest, uuidPrefix); ok {
+				s.nextID = max(s.nextID, id)
+				continue
+			}
+		}
 		if !e.Type().IsRegular() {
 			return fmt.Errorf("%w: non-regular engine object %s", ErrCorrupt, name)
 		}
-		if name == "LOCK" || name == "CURRENT" {
+		if name == "LOCK" || name == "CURRENT" || name == recoveryArenaName {
 			continue
 		}
-		kind, rest, _ := strings.Cut(name, "-")
 		var id uint64
 		switch kind {
 		case "DATA", "MANIFEST", "INDEX", "PARITY":
@@ -1028,6 +1067,10 @@ func (s *Store) Close() error {
 		s.active = nil
 	}
 	if s.lock != nil {
+		if s.recoveryArena != nil {
+			err = errors.Join(err, s.recoveryArena.Close())
+			s.recoveryArena = nil
+		}
 		if s.cleanWorkspaceOnClose {
 			err = errors.Join(err, s.cleanWorkspace())
 		}

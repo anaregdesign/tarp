@@ -31,6 +31,9 @@ var (
 	ErrUnsupportedPlatform = engine.ErrUnsupportedPlatform
 	// ErrNoSpace reports insufficient storage space or an exhausted quota.
 	ErrNoSpace = engine.ErrNoSpace
+	// ErrRecoveryCapacity reports an unprovisioned or exhausted protected
+	// recovery arena or a cut or write outside its configured workload limits.
+	ErrRecoveryCapacity = engine.ErrRecoveryCapacity
 	// ErrBusy reports a conflicting maintenance operation. Check OpError if present.
 	ErrBusy = engine.ErrBusy
 	// ErrCommitUncertain means publication has an unknown outcome. See OpError.

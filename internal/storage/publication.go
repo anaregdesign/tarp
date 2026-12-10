@@ -207,6 +207,13 @@ func (s *Store) publish(candidate format.Frontier) error {
 }
 
 func (s *Store) publishFor(candidate format.Frontier, actor string) (result error) {
+	if err := s.checkRecoveryLimits(); err != nil {
+		return err
+	}
+	if err := s.Config.RecoveryCapacity.checkSequence(candidate.LastUserSequence); err != nil {
+		return err
+	}
+	candidate.Recovery = s.Config.RecoveryCapacity.limits()
 	pattern := fmt.Sprintf(".tarp-current-%x-*.tmp", s.Current.UUID)
 	f, err := os.CreateTemp(s.Dir, pattern)
 	if err != nil {

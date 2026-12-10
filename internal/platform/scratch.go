@@ -2,8 +2,19 @@ package platform
 
 import (
 	"errors"
+	"io"
 	"os"
 )
+
+// ScratchFile is a disposable, initially empty file. Its storage may be backed
+// by a regular scratch inode or a region of a preallocated recovery arena.
+type ScratchFile interface {
+	io.Writer
+	io.ReaderAt
+	io.WriterAt
+	io.Closer
+	Truncate(int64) error
+}
 
 // OpenScratch opens a process-private file in dir and unlinks it before returning.
 // On the supported Unix filesystems its storage is released when the last

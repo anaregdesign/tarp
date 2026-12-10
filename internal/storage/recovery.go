@@ -15,6 +15,7 @@ import (
 	"github.com/anaregdesign/tarp/internal/format"
 	"github.com/anaregdesign/tarp/internal/index"
 	"github.com/anaregdesign/tarp/internal/index/memory"
+	"github.com/anaregdesign/tarp/internal/platform"
 )
 
 type Image struct {
@@ -28,6 +29,8 @@ type Image struct {
 	LargestLiveValueBytes int64
 	openRead              func(string, int)
 	indexReplayed         bool
+	recoveryCapacity      RecoveryCapacity
+	replayScratch         func() (platform.ScratchFile, error)
 	// Only an index build has a live capture whose pinned DATA can be repaired.
 	liveCapture bool
 }
@@ -212,7 +215,25 @@ func (image *Image) rebuildIndexFromData(ctx context.Context, backend index.Back
 func (image *Image) rebuildIndex(ctx context.Context, backend index.Backend, order *snapshotOrderCheck) error {
 	builder := newReplayBuilder(ctx, backend, image.Catalog.PrunedThroughSequence)
 	defer builder.abort()
-	if err := image.scanFrom(ctx, 0, "replay", builder.apply, order); err != nil {
+	var visit recordVisitor = builder.apply
+	if image.replayScratch != nil {
+		if builder.sort == nil {
+			return fmt.Errorf("%w: protected replay requires a sorted index builder", ErrRecoveryCapacity)
+		}
+		builder.sort.openScratch = image.replayScratch
+		var records uint64
+		visit = func(f *DataSegment, off int64, rec format.RecordHeader, key string) error {
+			records++
+			if records > image.recoveryCapacity.MaxUserSequence {
+				return fmt.Errorf("%w: selected DATA exceeds %d records", ErrRecoveryCapacity, image.recoveryCapacity.MaxUserSequence)
+			}
+			if err := image.recoveryCapacity.checkKeyBytes(len(key)); err != nil {
+				return err
+			}
+			return builder.apply(f, off, rec, key)
+		}
+	}
+	if err := image.scanFrom(ctx, 0, "replay", visit, order); err != nil {
 		return err
 	}
 	return builder.finishWith(image.measureLive(ctx))
