@@ -54,7 +54,11 @@ func reservedWriteFixture(t *testing.T) (string, Options) {
 	if verifyErr != nil {
 		t.Fatal(verifyErr)
 	}
-	db := openReservedWriteFixture(t, dir, opts, nil)
+	db, err := OpenWithIO(dir, opts, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
 	mustPut(t, db, "replace", "original")
 	mustPut(t, db, "remove", "kept by pin")
 	if err := db.CheckpointIndex(t.Context()); err != nil {
