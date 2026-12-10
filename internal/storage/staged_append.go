@@ -36,6 +36,9 @@ type StagedAppend struct {
 }
 
 func (s *Store) BeginStagedAppend() (*StagedAppend, error) {
+	if err := s.CheckReserveLayout(); err != nil {
+		return nil, err
+	}
 	if err := s.checkSequence(0); err != nil {
 		return nil, err
 	}

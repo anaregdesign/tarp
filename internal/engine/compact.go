@@ -48,6 +48,9 @@ func (db *DB) manualCompact(ctx context.Context, mode checkpointMode) (CompactRe
 	if err := ctx.Err(); err != nil {
 		return result, operationError("compact", "context", err)
 	}
+	if err := db.store.CheckReserveLayout(); err != nil {
+		return result, operationError("compact", "admission", err)
+	}
 	// A read-only repeat linearizes here. Avoid waking a maintenance worker
 	// or constructing a snapshot just to discover there is no work.
 	if mode == keyOrder {

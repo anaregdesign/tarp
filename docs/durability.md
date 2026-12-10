@@ -249,7 +249,7 @@ scratch also uses the arena. Pins or transactions may exhaust its logical
 space for the current handle, but cannot reduce the next Open's allowance.
 Automatic compaction, parity, and catalog rebasing are off for enrolled
 handles. `Close` releases resources without an automatic INDEX checkpoint
-or parity pass. No new or mandatory application startup write is protected.
+or parity pass. Full enrollment alone does not protect a subsequent write.
 
 **Reconfiguration and backups.** Supply the same recorded limits on every
 Open, even if the arena is missing. A missing, thin, or incompatible
@@ -263,6 +263,76 @@ selected DATA and sequence, not the arena or enrollment; provision and
 enroll the restored database separately if desired. Unenrolled stores and
 portable backups keep their ordinary format. Do not open an enrolled
 directory with an older binary that does not implement this profile.
+
+### Capacity-protected replacement batches on ext4
+
+`ProvisionPublicationReserve` adds a finite write allowance to an existing,
+closed database already enrolled in capacity-protected Full recovery. It
+requires ordinary free space and the same ext4 profile, on a kernel that
+supports `RENAME_EXCHANGE`. Provisioning does not change selected DATA or
+advance the user sequence. It initializes and syncs an active DATA tail, a
+second private selector inode (`.tarp-reserved-current`) and a separate
+1,245,184-byte B+tree scratch file (`.tarp-reserved-work`) before selecting
+the enrollment. If interrupted before selection, the next validated Full
+Open trims the unselected tail and retires the unpublished reserve files.
+After an uncertain provision, reopen to establish whether it was selected
+before attempting to provision again.
+
+Supply positive `Batches`, `BatchBytes` of at least 98 (the minimum encoded
+size of two records), and nonnegative `ForegroundBytes`. Provisioning keeps
+`BatchBytes * Batches` bytes for replacements, two user sequences and one
+publication generation per remaining batch. The active physical length is
+the committed end plus those reserved bytes plus `ForegroundBytes`, rounded
+up to a 4 KiB block. It must fit in `TargetSegmentBytes`; provisioning itself
+spends one generation. Choose `BatchBytes` for both encoded records together:
+48 header bytes plus key and value bytes for each. All ordinary record,
+key, and value limits still apply. Every Open checks the committed headroom,
+fixed active extent, writable initialized selectors and scratch under
+directory ownership. Missing, invalid, or underfit provisions fail closed;
+the unselected selector is never used as a recovery source.
+
+Call `ApplyReserved` on a fresh handle before ordinary mutation attempts.
+It accepts one or two `Put` inputs for existing keys; repeated inputs for
+the same key are folded as in `Apply`. Insertion and deletion are excluded.
+Read operations and pinned snapshots do not spend the allowance. Only the
+first admitted reserved attempt per Open is supported; close and reopen
+before the next, even if the attempt did not consume a durable batch.
+`ReservedBatchesRemaining` reports the selected count on a healthy handle;
+zero still means enrolled. Refusals do not fall back to ordinary writes.
+
+Full replay uses only `.tarp-recovery`, without relying on INDEX, and retains
+the initialized active tail. A fresh pager can replace both key addresses
+without splitting or copying overflow keys (at most two copy-on-write paths
+of up to 64 pages each); the extra scratch is available only after replay.
+The writer syncs DATA and the unselected selector, atomically exchanges the
+selector names, then syncs the directory. One `CURRENT` therefore selects
+both the committed DATA cut and the reduced count. The exchange updates
+existing directory entries; the two single-block selectors, active tail and
+scratch are already allocated and initialized. No new DATA, catalog, INDEX,
+block or inode is required for the supported write and protected Close.
+This guarantee assumes an intact selected image, no outside edits, and the
+mount, journal and device conditions above; process replacement at the
+selection boundary is not physical power-loss qualification.
+
+`NotApplied` leaves the preceding cut and allowance selected, although
+preselection I/O failures can require reopen. A failed exchange or uncertain
+directory sync reports `Unknown` and fences the handle; close and reopen to
+see which cut and count were selected, not to assume the attempt rolled back.
+Failures after confirmed durable publication report `Committed` for the
+replacement. Open syncs the directory before reusing the spare.
+
+Ordinary single and batch appends, including typed writes, use the same
+selector pair without spending a batch. They may use alignment slack and
+unused bytes or sequences from consumed batches, but cannot reduce the
+remaining allowance or rotate the active DATA. Ordinary runtime index
+mutations are not capacity-protected and can require reopen. Compaction,
+staged apply, explicit INDEX checkpoint/refresh, and parity publication
+cannot change the layout of an enrolled store, including after exhaustion.
+Backup needs ordinary destination space and copies only selected DATA
+prefixes, clearing both enrollments. There is no in-place renewal or
+unenrollment. To resize, renew or change layout, back up and restore to
+another directory and provision again with ordinary space. v0.20.0 does not
+read the reserved frontier variant.
 
 A successful new `Open` includes durable directory/lock/catalog initialization.
 The owner syncs the immediate parent even if another caller created the empty

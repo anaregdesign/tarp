@@ -26,6 +26,7 @@ var (
 	ErrUnsupportedPlatform = errors.New("tarp: unsupported platform")
 	ErrNoSpace             = errors.New("tarp: insufficient storage space")
 	ErrRecoveryCapacity    = storage.ErrRecoveryCapacity
+	ErrPublicationReserve  = storage.ErrPublicationReserve
 	ErrBusy                = errors.New("tarp: maintenance operation already active")
 	ErrCommitUncertain     = errors.New("tarp: commit outcome uncertain")
 )
@@ -100,7 +101,7 @@ func (e *SizeError) Unwrap() error { return ErrTooLarge }
 
 // BatchKeyError identifies an empty input key or a missing BatchDelete key.
 type BatchKeyError struct {
-	Operation string // BatchGet, BatchPut, BatchDelete, Apply or WriteBatchSizer.Add.
+	Operation string // BatchGet, BatchPut, BatchDelete, Apply, ApplyReserved or WriteBatchSizer.Add.
 	Index     int    // Zero-based position in the original request.
 	Err       error  // ErrEmptyKey or ErrNotFound.
 }

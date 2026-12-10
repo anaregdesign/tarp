@@ -82,6 +82,9 @@ func (db *DB) applyStaged(
 	if mutations == nil {
 		return nil
 	}
+	if err := db.store.CheckReserveLayout(); err != nil {
+		return operationError(stagedApplyOp, "admission", err)
+	}
 	if db.opts.IndexMode != IndexBTree {
 		return operationError(stagedApplyOp, "index", fmt.Errorf("%w: ApplyStaged requires IndexBTree", ErrInvalidOptions))
 	}
@@ -312,7 +315,7 @@ func (db *DB) acquireStagedDataLease(ctx context.Context, input *stagedInput, le
 }
 
 func (db *DB) commitStagedInput(ctx context.Context, input *stagedInput, data *stagedDataLease, attempt *commitstats.Attempt) (result error) {
-	previousActive := db.lockMutation(attempt)
+	previousActive := db.lockMutation(attempt, false)
 	defer func() { db.unlockMutation(previousActive, input.committed) }()
 	if err := errors.Join(ctx.Err(), db.health()); err != nil {
 		return operationError(stagedApplyOp, "admission", err)

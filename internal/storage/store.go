@@ -35,6 +35,7 @@ type Config struct {
 	Handles                                                   int
 	IndexedOpen                                               bool
 	RecoveryCapacity                                          RecoveryCapacity
+	RequireRecoveryEnrollment                                 bool
 }
 
 // LiveRecordSizes measures the largest encoded record and value-cache charge among live keys.
@@ -153,6 +154,7 @@ type Store struct {
 	fences                fenceCache
 	cleanWorkspaceOnClose bool
 	recoveryArena         *platform.RecoveryArena
+	reserveEnrolled       bool // Immutable after successful Open.
 	// Created reports that this Open published the initial CURRENT.
 	Created bool
 	// EnrolledRecovery reports that this Open published limits for an existing database.
@@ -312,9 +314,13 @@ func OpenIndexed(ctx context.Context, dir string, cfg Config, existingOnly bool,
 			image.openRead = s.IO.OpenRead
 		}
 		s.Current = image.Current
+		s.reserveEnrolled = s.Current.Reserve.Enabled()
 		s.nextID = max(s.nextID, image.Catalog.Index.ID)
 	} else if existingOnly {
 		return nil, nil, &os.PathError{Op: "open", Path: filepath.Join(s.Dir, "CURRENT"), Err: os.ErrNotExist}
+	}
+	if cfg.RequireRecoveryEnrollment && !s.Current.Recovery.Enabled() {
+		return nil, nil, reserveRefusal("existing Full enrollment required")
 	}
 	if err := s.openRecoveryArena(ctx, hasArena); err != nil {
 		return nil, nil, err
@@ -453,7 +459,12 @@ func (s *Store) recover(ctx context.Context, image *Image, listing directoryList
 		return err
 	}
 	s.active = active
-	if s.Segments[s.Current.ActiveID].Size.Load() != s.Current.ActiveCommittedEndOffset {
+	if s.ReservedPublicationEnabled() {
+		if err := s.verifyPublicationReserve(ctx); err != nil {
+			return err
+		}
+		s.Segments[s.Current.ActiveID].Size.Store(s.Current.ActiveCommittedEndOffset)
+	} else if s.Segments[s.Current.ActiveID].Size.Load() != s.Current.ActiveCommittedEndOffset {
 		if err := s.IO.Do("recover.truncate", func() error { return s.active.Truncate(s.Current.ActiveCommittedEndOffset) }); err != nil {
 			return err
 		}
@@ -614,6 +625,9 @@ func (s *Store) Rotate() error {
 // selects the new segment, catalog and user sequence in one publication.
 // Explicit checkpoint sealing selects a header-only log at the old sequence.
 func (s *Store) rotate(initialRecords appendData, lastSequence uint64, healthy func() error) error {
+	if err := s.CheckReserveLayout(); err != nil {
+		return err
+	}
 	segment, fd, err := s.newLog(initialRecords)
 	if err != nil {
 		var prepare *prepareError
@@ -696,7 +710,7 @@ func (s *Store) AppendPrepared(kind uint8, key, value []byte, healthy func() err
 			return prepare(Location{Segment: f, RecordOffset: off, RecordBytes: int64(len(b)), ValueBytes: int64(len(value)), Sequence: sequence})
 		}
 	}
-	segment, offset, err := s.appendRecords(data, sequence, healthy, attempt)
+	segment, offset, err := s.appendRecords(data, sequence, healthy, attempt, false)
 	if err != nil {
 		return Location{}, err
 	}
@@ -714,23 +728,23 @@ func (s *Store) AppendBatchPrepared(kind uint8, entries []Entry, healthy func() 
 	return s.appendBatchRecords(len(entries), func(i int) MixedEntry {
 		entry := entries[i]
 		return MixedEntry{Kind: kind, Key: entry.Key, Value: entry.Value}
-	}, healthy, prepare, attempt)
+	}, healthy, prepare, attempt, false)
 }
 
 // AppendMixedBatchPrepared stages index changes at the locations used by a mixed append.
-func (s *Store) AppendMixedBatchPrepared(entries []MixedEntry, healthy func() error, prepare func(int, Location) error, attempt *commitstats.Attempt) ([]Location, error) {
+func (s *Store) AppendMixedBatchPrepared(entries []MixedEntry, healthy func() error, prepare func(int, Location) error, attempt *commitstats.Attempt, reserved bool) ([]Location, error) {
 	return s.appendBatchRecords(len(entries), func(i int) MixedEntry {
 		entry := entries[i]
 		if entry.Kind == format.Delete {
 			entry.Value = nil
 		}
 		return entry
-	}, healthy, prepare, attempt)
+	}, healthy, prepare, attempt, reserved)
 }
 
 // Resolve each validated record on demand so homogeneous and mixed batches use
 // the same encoding and publication path without copying the input slice.
-func (s *Store) appendBatchRecords(count int, recordAt func(int) MixedEntry, healthy func() error, prepare func(int, Location) error, attempt *commitstats.Attempt) ([]Location, error) {
+func (s *Store) appendBatchRecords(count int, recordAt func(int) MixedEntry, healthy func() error, prepare func(int, Location) error, attempt *commitstats.Attempt, reserved bool) ([]Location, error) {
 	if count == 0 {
 		return nil, nil
 	}
@@ -776,7 +790,7 @@ func (s *Store) appendBatchRecords(count int, recordAt func(int) MixedEntry, hea
 			return nil
 		}
 	}
-	segment, offset, err := s.appendRecords(data, locations[len(locations)-1].Sequence, healthy, attempt)
+	segment, offset, err := s.appendRecords(data, locations[len(locations)-1].Sequence, healthy, attempt, reserved)
 	if err != nil {
 		return nil, err
 	}
@@ -799,16 +813,26 @@ type appendData struct {
 	writeAt func(*os.File, int64, hash.Hash) error
 }
 
-func (s *Store) appendRecords(data appendData, lastSequence uint64, healthy func() error, attempt *commitstats.Attempt) (*DataSegment, int64, error) {
+func (s *Store) appendRecords(data appendData, lastSequence uint64, healthy func() error, attempt *commitstats.Attempt, reserved bool) (*DataSegment, int64, error) {
 	defer attempt.Stop()
 	offset := s.Current.ActiveCommittedEndOffset
-	if offset > format.SegmentHeaderBytes && offset > s.Config.TargetSegmentBytes-data.size {
+	candidate := s.Current
+	if reserved || candidate.Reserve.Enabled() {
+		var err error
+		candidate, err = s.planReservedAppend(data.size, lastSequence, reserved)
+		if err != nil {
+			return nil, 0, err
+		}
+	} else if offset > format.SegmentHeaderBytes && offset > s.Config.TargetSegmentBytes-data.size {
 		attempt.SetPath(commitstats.RotationPath)
 		attempt.Begin(commitstats.Rotation)
 		if err := s.rotate(data, lastSequence, healthy); err != nil {
 			return nil, 0, err
 		}
 		return s.Segments[s.Current.ActiveID], format.SegmentHeaderBytes, nil
+	} else {
+		candidate.PublicationGeneration++
+		candidate.LastUserSequence, candidate.ActiveCommittedEndOffset = lastSequence, offset+data.size
 	}
 	attempt.SetPath(commitstats.AppendPath)
 	if data.prepare != nil {
@@ -828,10 +852,17 @@ func (s *Store) appendRecords(data appendData, lastSequence uint64, healthy func
 		return nil, 0, fault("commit.health", publication.NotApplied, true, err)
 	}
 	attempt.Begin(commitstats.CurrentPublication)
-	candidate := s.Current
-	candidate.PublicationGeneration++
-	candidate.LastUserSequence, candidate.ActiveCommittedEndOffset = lastSequence, offset+data.size
-	if err := s.publish(candidate); err != nil {
+	var err error
+	if candidate.Reserve.Enabled() {
+		actor := ""
+		if reserved {
+			actor = "reserved."
+		}
+		err = s.publishReserved(candidate, actor)
+	} else {
+		err = s.publish(candidate)
+	}
+	if err != nil {
 		return nil, 0, err
 	}
 	segment := s.Segments[s.Current.ActiveID]
@@ -922,6 +953,17 @@ func (s *Store) inspectNames(ctx context.Context, entries []os.DirEntry, listing
 				listing.hasWorkspace = true
 			}
 			continue
+		}
+		if s.Current.Recovery.Enabled() && (name == reservedSelectorName || name == reservedScratchName) {
+			if s.Current.Reserve.Enabled() {
+				continue // Verified separately as part of the selected provision.
+			}
+			if e.Type().IsRegular() {
+				if listing != nil {
+					listing.objects = append(listing.objects, directoryObject{entry: e, kind: name})
+				}
+				continue
+			}
 		}
 		kind, rest, _ := strings.Cut(name, "-")
 		if kind == "INDEX" && (s.ProtectedRecovery() || s.Current.Recovery.Enabled()) {
@@ -1021,6 +1063,10 @@ func (s *Store) cleanupValidated(ctx context.Context, objects []directoryObject)
 			}
 		case ".tarp-current":
 			// Only owned temporary files were included in the listing.
+		case reservedSelectorName, reservedScratchName:
+			if s.Current.Reserve.Enabled() {
+				continue
+			}
 		default:
 			continue
 		}

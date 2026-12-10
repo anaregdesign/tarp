@@ -26,6 +26,8 @@ INDEX-<32 lowercase UUID hex>-<16 lowercase nonzero ID hex>
 .tarp-current-<32 lowercase UUID hex>-<random>.tmp
 .tarp-work/
 .tarp-recovery (optional)
+.tarp-reserved-current (optional)
+.tarp-reserved-work (optional)
 ```
 
 DATA segment, MANIFEST and INDEX file IDs share one allocation space and do not wrap. Recognized names are inspected
@@ -39,6 +41,11 @@ The optional `.tarp-recovery` is a preprovisioned, fixed-length scratch file for
 It has no encoded format or authoritative contents, is never retired as
 garbage, and is not included in backups. The authoritative enrollment and
 its bounds reside in `CURRENT`, independently of the presence of the arena.
+The `.tarp-reserved-*` files are preprovisioned for
+[capacity-protected replacement batches](durability.md#capacity-protected-replacement-batches-on-ext4).
+They are not backup objects. `.tarp-reserved-work` has no authoritative
+contents. The unselected `.tarp-reserved-current` is scratch, not a fallback
+selector, and may contain a partial write or the previous frontier.
 
 ## DATA segment header: 64 bytes
 
@@ -145,7 +152,30 @@ implicitly select a physical reservation.
 
 Existing selected sealed segment lengths must match exactly. Active physical
 length must be at least its committed end; only a suffix strictly beyond that
-end is discardable after validation and compatible-options checks.
+end is discardable after validation and compatible-options checks, and only
+when no publication reserve is selected.
+
+### Reserved publication frontier: exactly 144 bytes
+
+With a publication reserve, the prefix through byte 119 uses the same fields
+as above, except that bytes [8,10) hold version 1 and [10,12) hold length 144.
+The Full recovery limits must be present. The suffix is:
+
+| Offset | Bytes | Field |
+| ---: | ---: | --- |
+| 120 | 8 | Initialized active physical end (exclusive, 4 KiB aligned) |
+| 128 | 4 | Maximum combined encoded DATA bytes per reserved batch (at least 98) |
+| 132 | 4 | Remaining reserved batches, including zero when exhausted |
+| 136 | 4 | Reserved |
+| 140 | 4 | CRC32C of bytes [0,140) |
+
+The active physical length must match the initialized end exactly. The
+selected cut leaves byte headroom for the recorded maximum times the remaining
+count, two user sequences per remaining batch within the Full limit, and one
+generation per remaining batch. Ordinary appends preserve those bounds;
+reserved replacements advance the committed end, user sequence and generation
+and decrement the count in one selection. An ordinary portable backup emits
+the 128-byte variant with both enrollments cleared.
 
 ## Shared catalog/backup envelope: 32 bytes
 

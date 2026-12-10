@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"context"
 	"crypto/sha256"
 	"errors"
 	"fmt"
@@ -9,6 +10,7 @@ import (
 	"path/filepath"
 
 	"github.com/anaregdesign/tarp/internal/format"
+	"github.com/anaregdesign/tarp/internal/platform"
 	"github.com/anaregdesign/tarp/internal/publication"
 )
 
@@ -106,6 +108,9 @@ func (s *Store) publishStagedCatalogAppend(catalog format.Catalog, inserted []fo
 }
 
 func (s *Store) publishCatalogObject(catalog format.Catalog, entries CatalogEntries, candidate format.Frontier, actor string, offGate func(func() error) error, incremental bool, encode func() []byte) (result error) {
+	if err := s.CheckReserveLayout(); err != nil {
+		return err
+	}
 	id, err := s.allocateID()
 	if err != nil {
 		return fault("catalog.identity", publication.NotApplied, false, err)
@@ -207,6 +212,9 @@ func (s *Store) publish(candidate format.Frontier) error {
 }
 
 func (s *Store) publishFor(candidate format.Frontier, actor string) (result error) {
+	if err := s.CheckReserveLayout(); err != nil {
+		return err
+	}
 	if err := s.checkRecoveryLimits(); err != nil {
 		return err
 	}
@@ -237,6 +245,12 @@ func (s *Store) publishFor(candidate format.Frontier, actor string) (result erro
 	}
 	if err := s.IO.Sync(f, actor+"current.sync"); err != nil {
 		return fault("current.sync", publication.NotApplied, true, err)
+	}
+	// Only first enrollment may allocate a selector for a reserved frontier.
+	if candidate.Reserve.Enabled() {
+		if err := platform.VerifyInitializedFile(context.Background(), f, format.ReservedFrontierBytes); err != nil {
+			return fault("current.provision", publication.NotApplied, true, fmt.Errorf("%w: %w", ErrPublicationReserve, err))
+		}
 	}
 	if err := f.Close(); err != nil {
 		closed = true

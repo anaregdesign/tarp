@@ -64,6 +64,7 @@ func (c *Capture) PortableCatalog() (format.Frontier, []byte) {
 	frontier := c.Current
 	frontier.ManifestDigest = sha256.Sum256(manifest)
 	frontier.Recovery = format.RecoveryLimits{}
+	frontier.Reserve = format.PublicationReserve{}
 	return frontier, manifest
 }
 

@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/anaregdesign/tarp/internal/format"
 	"github.com/anaregdesign/tarp/internal/index"
 	"github.com/anaregdesign/tarp/internal/platform"
 )
@@ -18,6 +19,11 @@ import (
 const MinBudget int64 = 256 << 10
 const DefaultBudget int64 = 8 << 20
 const pageCharge = pageSize + 192
+
+// After bulk replay, an existing-key overwrite copies at most one path
+// without splitting or copying overflow keys. Allow rounding at the pager
+// boundary and one unit each for the two transaction ID logs.
+const ReservedOverwriteScratchBytes = ((format.ReservedBatchMaxRecords*maxDepth*pageSize+platform.RecoveryArenaUnit-1)/platform.RecoveryArenaUnit + 3) * platform.RecoveryArenaUnit
 
 // countedFile measures logical file lengths (including holes), rather than
 // inferring host-device writes from a scratch file's apparent size.

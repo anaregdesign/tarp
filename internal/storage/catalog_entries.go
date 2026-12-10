@@ -200,7 +200,9 @@ func (v CatalogEntries) Index(entry format.CatalogEntry) int {
 
 func (s *Store) CatalogEntries() CatalogEntries { return s.catalogEntries }
 
-func (s *Store) CatalogMetadataBytes() uint64 { return s.catalogBytes + format.FrontierBytes }
+func (s *Store) CatalogMetadataBytes() uint64 {
+	return s.catalogBytes + uint64(s.Current.EncodedBytes())
+}
 
 func (s *Store) sealedThroughSequence() uint64 {
 	if n := s.catalogEntries.Len(); n > 0 {

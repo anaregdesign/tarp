@@ -18,14 +18,18 @@ import (
 )
 
 const (
-	SegmentHeaderBytes = 64
-	RecordHeaderBytes  = entrysize.RecordHeaderBytes
-	FrontierBytes      = 128
-	RawLogKind         = 1
-	SnapshotKind       = 2
-	CleanedLogKind     = 3
-	Put                = 1
-	Delete             = 2
+	SegmentHeaderBytes      = 64
+	RecordHeaderBytes       = entrysize.RecordHeaderBytes
+	FrontierBytes           = 128
+	ReservedFrontierBytes   = 144
+	ReservedBatchMaxRecords = 2
+	ReservedBatchMinBytes   = ReservedBatchMaxRecords * (RecordHeaderBytes + 1)
+	ReservedDataBlockBytes  = 4096
+	RawLogKind              = 1
+	SnapshotKind            = 2
+	CleanedLogKind          = 3
+	Put                     = 1
+	Delete                  = 2
 )
 
 var (
@@ -265,6 +269,7 @@ type Frontier struct {
 	ActiveCommittedEndOffset          int64
 	LastUserSequence                  uint64
 	Recovery                          RecoveryLimits
+	Reserve                           PublicationReserve
 }
 
 // RecoveryLimits binds the recovery envelope to CURRENT. Both limits are zero
@@ -275,10 +280,26 @@ type RecoveryLimits struct {
 
 func (r RecoveryLimits) Enabled() bool { return r != (RecoveryLimits{}) }
 
+// PublicationReserve binds the fixed active DATA extent and remaining
+// publications to the selected cut. Zero remaining still means enrolled.
+type PublicationReserve struct {
+	DataEnd               int64
+	BatchBytes, Remaining uint32
+}
+
+func (r PublicationReserve) Enabled() bool { return r != (PublicationReserve{}) }
+
+func (f Frontier) EncodedBytes() int {
+	if f.Reserve.Enabled() {
+		return ReservedFrontierBytes
+	}
+	return FrontierBytes
+}
+
 func EncodeFrontier(f Frontier) []byte {
-	b := make([]byte, FrontierBytes)
+	b := make([]byte, f.EncodedBytes())
 	copy(b, "TARPHEAD")
-	order.PutUint16(b[10:], FrontierBytes)
+	order.PutUint16(b[10:], uint16(len(b)))
 	copy(b[16:], f.UUID[:])
 	order.PutUint64(b[32:], f.PublicationGeneration)
 	order.PutUint64(b[40:], f.ManifestID)
@@ -288,7 +309,14 @@ func EncodeFrontier(f Frontier) []byte {
 	order.PutUint64(b[96:], f.LastUserSequence)
 	order.PutUint64(b[104:], f.Recovery.MaxUserSequence)
 	order.PutUint64(b[112:], f.Recovery.MaxKeyBytes)
-	order.PutUint32(b[124:], crc32.Checksum(b[:124], table))
+	if f.Reserve.Enabled() {
+		order.PutUint16(b[8:], 1)
+		order.PutUint64(b[120:], uint64(f.Reserve.DataEnd))
+		order.PutUint32(b[128:], f.Reserve.BatchBytes)
+		order.PutUint32(b[132:], f.Reserve.Remaining)
+	}
+	end := len(b) - 4
+	order.PutUint32(b[end:], crc32.Checksum(b[:end], table))
 	return b
 }
 
@@ -309,11 +337,16 @@ func DecodeFrontier(b []byte) (Frontier, error) {
 	if err := CheckFrontierSignature(b); err != nil {
 		return f, err
 	}
-	if len(b) != FrontierBytes {
+	if len(b) != FrontierBytes && len(b) != ReservedFrontierBytes {
 		return f, bad("frontier length")
 	}
-	if !zero(b[8:10]) || order.Uint16(b[10:]) != FrontierBytes || !zero(b[12:16]) || !zero(b[120:124]) ||
-		crc32.Checksum(b[:124], table) != order.Uint32(b[124:]) {
+	wantVersion, reserved := uint16(0), 120
+	if len(b) == ReservedFrontierBytes {
+		wantVersion, reserved = 1, 136
+	}
+	checksum := len(b) - 4
+	if order.Uint16(b[8:]) != wantVersion || int(order.Uint16(b[10:])) != len(b) || !zero(b[12:16]) ||
+		!zero(b[reserved:checksum]) || crc32.Checksum(b[:checksum], table) != order.Uint32(b[checksum:]) {
 		return f, bad("frontier checksum or fields")
 	}
 	copy(f.UUID[:], b[16:32])
@@ -329,6 +362,16 @@ func DecodeFrontier(b []byte) (Frontier, error) {
 	if r := f.Recovery; r.Enabled() && (r.MaxUserSequence == 0 || r.MaxUserSequence < f.LastUserSequence ||
 		r.MaxKeyBytes == 0 || r.MaxKeyBytes > math.MaxInt64-RecordHeaderBytes) {
 		return Frontier{}, bad("frontier recovery limits")
+	}
+	if wantVersion == 1 {
+		r := PublicationReserve{
+			DataEnd: int64(order.Uint64(b[120:])), BatchBytes: order.Uint32(b[128:]), Remaining: order.Uint32(b[132:]),
+		}
+		if !f.Recovery.Enabled() || r.DataEnd < f.ActiveCommittedEndOffset ||
+			r.DataEnd%ReservedDataBlockBytes != 0 || r.BatchBytes < ReservedBatchMinBytes {
+			return Frontier{}, bad("frontier publication reserve")
+		}
+		f.Reserve = r
 	}
 	return f, nil
 }

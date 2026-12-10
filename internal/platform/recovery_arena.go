@@ -1,9 +1,11 @@
 package platform
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"sync"
 )
@@ -15,18 +17,46 @@ var ErrRecoveryCapacity = errors.New("tarp: insufficient protected recovery capa
 // RecoveryArena suballocates a fully written file without extending it,
 // truncating it, or adding an inode. Mappings never survive the owning handle.
 type RecoveryArena struct {
-	file *os.File
-	size int64
-	mu   sync.Mutex
-	next int64
-	free []int64
+	file, extra     *os.File
+	size, extraFrom int64
+	mu              sync.Mutex
+	next            int64
+	free            []int64
 }
 
 func (a *RecoveryArena) OpenScratch() (ScratchFile, error) {
 	return &arenaFile{arena: a, blocks: make(map[int64]int64)}, nil
 }
 
-func (a *RecoveryArena) Close() error { return a.file.Close() }
+// Extend adds a separate provision without moving any existing mappings.
+// The owner calls it before exposing the arena to concurrent users.
+func (a *RecoveryArena) Extend(ctx context.Context, path string, minimum int64) error {
+	extra, err := OpenRecoveryArena(ctx, path, minimum)
+	if err != nil {
+		return err
+	}
+	if a.extra != nil || extra.size > math.MaxInt64-a.size {
+		return errors.Join(invalidArena("combined arena size is not representable"), extra.Close())
+	}
+	a.extra, a.extraFrom = extra.file, a.size
+	a.size += extra.size
+	return nil
+}
+
+func (a *RecoveryArena) diskOffset(at int64) (*os.File, int64) {
+	if a.extra != nil && at >= a.extraFrom {
+		return a.extra, at - a.extraFrom
+	}
+	return a.file, at
+}
+
+func (a *RecoveryArena) Close() error {
+	err := a.file.Close()
+	if a.extra != nil {
+		err = errors.Join(err, a.extra.Close())
+	}
+	return err
+}
 
 func (a *RecoveryArena) take() (int64, error) {
 	a.mu.Lock()
@@ -67,7 +97,8 @@ func (f *arenaFile) ReadAt(p []byte, off int64) (int, error) {
 		block, within := off/RecoveryArenaUnit, off%RecoveryArenaUnit
 		part := p[:min(int64(len(p)), RecoveryArenaUnit-within)]
 		if at, present := f.blocks[block]; present {
-			got, err := f.arena.file.ReadAt(part, at+within)
+			disk, pos := f.arena.diskOffset(at)
+			got, err := disk.ReadAt(part, pos+within)
 			if err != nil {
 				return n + got, err
 			}
@@ -121,7 +152,8 @@ func (f *arenaFile) writeAt(p []byte, off int64) (int, error) {
 			}
 			// Unwritten bytes of a logical file must not expose prior scratch.
 			if int64(len(part)) < RecoveryArenaUnit {
-				if _, err := f.arena.file.WriteAt(arenaZeros[:], at); err != nil {
+				disk, pos := f.arena.diskOffset(at)
+				if _, err := disk.WriteAt(arenaZeros[:], pos); err != nil {
 					f.arena.mu.Lock()
 					f.arena.free = append(f.arena.free, at)
 					f.arena.mu.Unlock()
@@ -130,7 +162,8 @@ func (f *arenaFile) writeAt(p []byte, off int64) (int, error) {
 			}
 			f.blocks[block] = at
 		}
-		got, err := f.arena.file.WriteAt(part, at+within)
+		disk, pos := f.arena.diskOffset(at)
+		got, err := disk.WriteAt(part, pos+within)
 		n += got
 		f.size = max(f.size, off+int64(got))
 		if err != nil {
@@ -156,7 +189,8 @@ func (f *arenaFile) Truncate(size int64) error {
 	if size < f.size {
 		block, within := size/RecoveryArenaUnit, size%RecoveryArenaUnit
 		if at, present := f.blocks[block]; present && within != 0 {
-			if _, err := f.arena.file.WriteAt(arenaZeros[within:], at+within); err != nil {
+			disk, pos := f.arena.diskOffset(at)
+			if _, err := disk.WriteAt(arenaZeros[within:], pos+within); err != nil {
 				return err
 			}
 		}

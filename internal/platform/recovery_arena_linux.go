@@ -13,9 +13,10 @@ import (
 )
 
 const (
-	ext4Magic   = 0xef53
-	fsIOCFiemap = 0xc020660b // _IOWR('f', 11, struct fiemap) on Linux amd64 and arm64.
-	fiemapLast  = 1
+	ext4Magic      = 0xef53
+	fsIOCFiemap    = 0xc020660b // _IOWR('f', 11, struct fiemap) on Linux amd64 and arm64.
+	fiemapLast     = 1
+	renameExchange = 2
 )
 
 type fiemapExtent struct {
@@ -41,28 +42,10 @@ func OpenRecoveryArena(ctx context.Context, path string, minimum int64) (_ *Reco
 			result = errors.Join(result, f.Close())
 		}
 	}()
-	st, err := f.Stat()
+	size, err := privateExt4File(f)
 	if err != nil {
 		return nil, err
 	}
-	if !st.Mode().IsRegular() || st.Mode().Perm()&0077 != 0 || st.Sys().(*syscall.Stat_t).Nlink != 1 {
-		return nil, invalidArena("arena must be a private regular file with one link")
-	}
-	parent, err := os.Stat(filepath.Dir(path))
-	if err != nil {
-		return nil, err
-	}
-	if st.Sys().(*syscall.Stat_t).Dev != parent.Sys().(*syscall.Stat_t).Dev {
-		return nil, invalidArena("arena must be on the database filesystem")
-	}
-	var fs syscall.Statfs_t
-	if err := syscall.Fstatfs(int(f.Fd()), &fs); err != nil {
-		return nil, err
-	}
-	if fs.Type != ext4Magic || fs.Bsize != 4096 || fs.Frsize != 4096 {
-		return nil, fmt.Errorf("%w: protected recovery requires local ext4 with 4096-byte blocks", ErrUnsupported)
-	}
-	size := st.Size()
 	if size < minimum || size%RecoveryArenaUnit != 0 {
 		return nil, fmt.Errorf("%w: arena length %d; need at least %d bytes in %d-byte units", ErrRecoveryCapacity, size, minimum, RecoveryArenaUnit)
 	}
@@ -79,6 +62,47 @@ func OpenRecoveryArena(ctx context.Context, path string, minimum int64) (_ *Reco
 		return nil, err
 	}
 	return &RecoveryArena{file: f, size: size}, nil
+}
+
+func privateExt4File(f *os.File) (int64, error) {
+	st, err := f.Stat()
+	if err != nil {
+		return 0, err
+	}
+	if !st.Mode().IsRegular() || st.Mode().Perm()&0077 != 0 || st.Sys().(*syscall.Stat_t).Nlink != 1 {
+		return 0, invalidArena("file must be a private regular file with one link")
+	}
+	parent, err := os.Stat(filepath.Dir(f.Name()))
+	if err != nil {
+		return 0, err
+	}
+	if st.Sys().(*syscall.Stat_t).Dev != parent.Sys().(*syscall.Stat_t).Dev {
+		return 0, invalidArena("file must be on the database filesystem")
+	}
+	var fs syscall.Statfs_t
+	if err := syscall.Fstatfs(int(f.Fd()), &fs); err != nil {
+		return 0, err
+	}
+	if fs.Type != ext4Magic || fs.Bsize != 4096 || fs.Frsize != 4096 {
+		return 0, fmt.Errorf("%w: protected capacity requires local ext4 with 4096-byte blocks", ErrUnsupported)
+	}
+	return st.Size(), nil
+}
+
+// VerifyInitializedFile checks a writable provision under directory ownership.
+func VerifyInitializedFile(ctx context.Context, f *os.File, length int64) error {
+	size, err := privateExt4File(f)
+	if err != nil {
+		return err
+	}
+	if size != length || length <= 0 {
+		return invalidArena("wrong initialized file length")
+	}
+	return checkWrittenExtents(ctx, f, uint64(length))
+}
+
+func ExchangeFiles(a, b string) error {
+	return renameWithFlag(a, b, renameExchange, "rename-exchange")
 }
 
 // FIEMAP distinguishes initialized extents from cached zeros in unwritten

@@ -79,6 +79,7 @@ type DB struct {
 	// Protected by writer. Selected DATA accounting can be incomplete until
 	// relocation finishes after a checkpoint or cleaning publication.
 	layoutRemapping bool
+	reserveMutated  bool // Writer gate; the fresh pager has admitted a mutation.
 
 	// Keep the workers last so their growth cannot shift the fields used by Get.
 	readSegments scanSegmentSets
@@ -121,17 +122,7 @@ func openDB(ctx context.Context, dir string, opts Options, existingOnly bool, fs
 	if err != nil {
 		return nil, err
 	}
-	cfg := storage.Config{
-		IndexedOpen: opts.OpenValidation == Indexed, ValueCacheBudgetBytes: opts.ValueCacheBudgetBytes,
-		MaxRecordBytes: opts.MaxRecordBytes, TargetSegmentBytes: opts.TargetSegmentBytes, Handles: opts.ReadFileHandles,
-		RecoveryCapacity: opts.RecoveryCapacity,
-	}
-	s, keys, err := storage.OpenIndexed(ctx, dir, cfg, existingOnly, fs, func(s *storage.Store) (index.Backend, error) {
-		if open := s.RecoveryScratch(); open != nil {
-			return btree.NewWithScratch(opts.BTreeMemoryBudgetBytes/2, open)
-		}
-		return openIndex(s, opts.IndexMode, opts.BTreeMemoryBudgetBytes/2)
-	}, opts.importCheckpoint, opts.fastCheckpointImporter())
+	s, keys, err := openStore(ctx, dir, opts, existingOnly, fs, false)
 	if err != nil {
 		return nil, operationError("open", "recovery", err)
 	}
@@ -159,6 +150,20 @@ func openDB(ctx context.Context, dir string, opts Options, existingOnly bool, fs
 	}
 	db.startMaintenance()
 	return db, nil
+}
+
+func openStore(ctx context.Context, dir string, opts Options, existingOnly bool, fs *storage.IO, requireRecovery bool) (*storage.Store, index.Backend, error) {
+	cfg := storage.Config{
+		IndexedOpen: opts.OpenValidation == Indexed, ValueCacheBudgetBytes: opts.ValueCacheBudgetBytes,
+		MaxRecordBytes: opts.MaxRecordBytes, TargetSegmentBytes: opts.TargetSegmentBytes, Handles: opts.ReadFileHandles,
+		RecoveryCapacity: opts.RecoveryCapacity, RequireRecoveryEnrollment: requireRecovery,
+	}
+	return storage.OpenIndexed(ctx, dir, cfg, existingOnly, fs, func(s *storage.Store) (index.Backend, error) {
+		if open := s.RecoveryScratch(); open != nil {
+			return btree.NewWithScratch(opts.BTreeMemoryBudgetBytes/2, open)
+		}
+		return openIndex(s, opts.IndexMode, opts.BTreeMemoryBudgetBytes/2)
+	}, opts.importCheckpoint, opts.fastCheckpointImporter())
 }
 
 func (db *DB) health() error {
@@ -385,7 +390,7 @@ func (db *DB) Delete(key []byte) (result error) {
 
 // lockMutation notifies automatic maintenance of queued writers and returns the
 // active file ID used to detect a rotation when releasing the writer gate.
-func (db *DB) lockMutation(attempt *commitstats.Attempt) uint64 {
+func (db *DB) lockMutation(attempt *commitstats.Attempt, reserved bool) uint64 {
 	db.cleaner.writers.Add(1)
 	hooks := db.hooks
 	if hooks != nil && hooks.WriterWait != nil {
@@ -393,6 +398,9 @@ func (db *DB) lockMutation(attempt *commitstats.Attempt) uint64 {
 	}
 	attempt.Begin(commitstats.WriterWait)
 	db.writer.Lock()
+	if !reserved && db.store.ReservedPublicationEnabled() {
+		db.reserveMutated = true
+	}
 	attempt.Begin(commitstats.Prepare)
 	if hooks != nil && hooks.WriterWait != nil {
 		hooks.WriterWait(true)
@@ -427,7 +435,7 @@ func (db *DB) mutate(kind uint8, key, value []byte, attempt *commitstats.Attempt
 	if kind == format.Delete {
 		op = "delete"
 	}
-	previousActive := db.lockMutation(attempt)
+	previousActive := db.lockMutation(attempt, false)
 	invalidatedSealed := false
 	defer func() { db.unlockMutation(previousActive, invalidatedSealed) }()
 	defer attempt.Stop()

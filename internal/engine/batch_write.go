@@ -200,7 +200,7 @@ func (b PreparedBatch) apply(attempt *commitstats.Attempt) error {
 	if len(records) == 0 {
 		return nil
 	}
-	previousActive := db.lockMutation(attempt)
+	previousActive := db.lockMutation(attempt, false)
 	invalidatedSealed := false
 	defer func() { db.unlockMutation(previousActive, invalidatedSealed) }()
 	defer attempt.Stop()

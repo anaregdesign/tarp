@@ -519,5 +519,5 @@ func readCurrent(path string) (b []byte, result error) {
 		return nil, err
 	}
 	defer func() { result = errors.Join(result, fd.Close()) }()
-	return io.ReadAll(io.LimitReader(fd, format.FrontierBytes+1))
+	return io.ReadAll(io.LimitReader(fd, format.ReservedFrontierBytes+1))
 }
