@@ -264,7 +264,16 @@ type Frontier struct {
 	ActiveID                          uint64
 	ActiveCommittedEndOffset          int64
 	LastUserSequence                  uint64
+	Recovery                          RecoveryLimits
 }
+
+// RecoveryLimits binds the recovery envelope to CURRENT. Both limits are zero
+// in an unenrolled database.
+type RecoveryLimits struct {
+	MaxUserSequence, MaxKeyBytes uint64
+}
+
+func (r RecoveryLimits) Enabled() bool { return r != (RecoveryLimits{}) }
 
 func EncodeFrontier(f Frontier) []byte {
 	b := make([]byte, FrontierBytes)
@@ -277,6 +286,8 @@ func EncodeFrontier(f Frontier) []byte {
 	order.PutUint64(b[80:], f.ActiveID)
 	order.PutUint64(b[88:], uint64(f.ActiveCommittedEndOffset))
 	order.PutUint64(b[96:], f.LastUserSequence)
+	order.PutUint64(b[104:], f.Recovery.MaxUserSequence)
+	order.PutUint64(b[112:], f.Recovery.MaxKeyBytes)
 	order.PutUint32(b[124:], crc32.Checksum(b[:124], table))
 	return b
 }
@@ -301,7 +312,7 @@ func DecodeFrontier(b []byte) (Frontier, error) {
 	if len(b) != FrontierBytes {
 		return f, bad("frontier length")
 	}
-	if !zero(b[8:10]) || order.Uint16(b[10:]) != FrontierBytes || !zero(b[12:16]) || !zero(b[104:124]) ||
+	if !zero(b[8:10]) || order.Uint16(b[10:]) != FrontierBytes || !zero(b[12:16]) || !zero(b[120:124]) ||
 		crc32.Checksum(b[:124], table) != order.Uint32(b[124:]) {
 		return f, bad("frontier checksum or fields")
 	}
@@ -314,6 +325,11 @@ func DecodeFrontier(b []byte) (Frontier, error) {
 		return f, bad("frontier bounds")
 	}
 	f.ActiveCommittedEndOffset, f.LastUserSequence = int64(end), order.Uint64(b[96:])
+	f.Recovery = RecoveryLimits{MaxUserSequence: order.Uint64(b[104:]), MaxKeyBytes: order.Uint64(b[112:])}
+	if r := f.Recovery; r.Enabled() && (r.MaxUserSequence == 0 || r.MaxUserSequence < f.LastUserSequence ||
+		r.MaxKeyBytes == 0 || r.MaxKeyBytes > math.MaxInt64-RecordHeaderBytes) {
+		return Frontier{}, bad("frontier recovery limits")
+	}
 	return f, nil
 }
 

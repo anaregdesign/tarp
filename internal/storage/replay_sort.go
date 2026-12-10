@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
 	"slices"
 
 	"github.com/anaregdesign/tarp/internal/format"
@@ -30,6 +29,7 @@ type replayEvent struct {
 type sortedReplay struct {
 	ctx         context.Context
 	dir         string
+	openScratch func() (platform.ScratchFile, error)
 	limit, used int64
 	budget      *orderedScratchBudget
 	chunk       []replayEvent
@@ -243,13 +243,20 @@ func (s *sortedReplay) reduceEvents(pruned uint64, emit func(replayEvent) error)
 
 // A replayRun is a sorted stream of replay events in a scratch file.
 type replayRun struct {
-	fd     *os.File
+	fd     platform.ScratchFile
 	bytes  int64
 	maxKey int
 	budget *orderedScratchBudget
 }
 
 func (s *sortedReplay) newRun() (*replayRun, error) {
+	if s.openScratch != nil {
+		f, err := s.openScratch()
+		if err != nil {
+			return nil, err
+		}
+		return &replayRun{fd: f, budget: s.budget}, nil
+	}
 	r, err := newReplayRun(s.dir)
 	if err == nil {
 		r.budget = s.budget

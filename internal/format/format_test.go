@@ -273,6 +273,27 @@ func TestScanHandlesReadAtResults(t *testing.T) {
 	}
 }
 
+func TestDecodeFrontierRecoveryEnvelope(t *testing.T) {
+	base := Frontier{PublicationGeneration: 1, ManifestID: 2, ActiveID: 1,
+		ActiveCommittedEndOffset: SegmentHeaderBytes, LastUserSequence: 3}
+	base.Recovery = RecoveryLimits{MaxUserSequence: 3, MaxKeyBytes: 64}
+	if got, err := DecodeFrontier(EncodeFrontier(base)); err != nil || got != base {
+		t.Fatalf("protected frontier round trip: %+v, %v", got, err)
+	}
+	for _, invalid := range []RecoveryLimits{
+		{MaxUserSequence: 2, MaxKeyBytes: 64},
+		{MaxUserSequence: 3},
+		{MaxKeyBytes: 64},
+		{MaxUserSequence: 3, MaxKeyBytes: ^uint64(0)},
+	} {
+		f := base
+		f.Recovery = invalid
+		if _, err := DecodeFrontier(EncodeFrontier(f)); !errors.Is(err, ErrCorrupt) {
+			t.Fatalf("accepted invalid recovery envelope %+v: %v", invalid, err)
+		}
+	}
+}
+
 func FuzzDecoders(f *testing.F) {
 	data, sealed, _ := parityFixture(100)
 	parity := parityFor(f, data, sealed)
@@ -292,6 +313,8 @@ func FuzzDecoders(f *testing.F) {
 		}}),
 		EncodeRecord(Put, 1, []byte("k"), nil),
 		EncodeFrontier(Frontier{PublicationGeneration: 1, ManifestID: 2, ActiveID: 1, ActiveCommittedEndOffset: SegmentHeaderBytes}),
+		EncodeFrontier(Frontier{PublicationGeneration: 1, ManifestID: 2, ActiveID: 1, ActiveCommittedEndOffset: SegmentHeaderBytes,
+			Recovery: RecoveryLimits{MaxUserSequence: 2, MaxKeyBytes: 64}}),
 		EncodeBackup(Backup{}),
 	} {
 		f.Add(b)

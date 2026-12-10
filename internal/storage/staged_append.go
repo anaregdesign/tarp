@@ -55,6 +55,12 @@ func (a *StagedAppend) Append(kind uint8, key, value []byte, attempt *commitstat
 	if a.last == math.MaxUint64 {
 		return Location{}, fault("staged.sequence", publication.NotApplied, false, errors.New("storage: sequence exhausted"))
 	}
+	if err := a.store.Config.RecoveryCapacity.checkSequence(a.last + 1); err != nil {
+		return Location{}, err
+	}
+	if err := a.store.Config.RecoveryCapacity.checkKeyBytes(len(key)); err != nil {
+		return Location{}, err
+	}
 	if len(key) == 0 || (kind != format.Put && kind != format.Delete) || (kind == format.Delete && len(value) != 0) {
 		return Location{}, errors.New("storage: invalid staged record")
 	}

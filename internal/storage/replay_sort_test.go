@@ -34,7 +34,7 @@ func TestSortedReplayClosesRemainingRunsAfterOneCloseFails(t *testing.T) {
 	if err := s.close(); !errors.Is(err, os.ErrClosed) {
 		t.Fatalf("close: %v", err)
 	}
-	if _, err := other.fd.Stat(); !errors.Is(err, os.ErrClosed) {
+	if _, err := other.fd.ReadAt(make([]byte, 1), 0); !errors.Is(err, os.ErrClosed) {
 		t.Fatalf("second run: %v", err)
 	}
 	if err := s.close(); err != nil {

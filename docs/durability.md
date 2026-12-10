@@ -186,6 +186,84 @@ fail explicitly.
 At the database root, cleanup identifies obsolete DATA, catalogs and temporary
 CURRENT files by their UUID-bound names.
 
+### Capacity-protected Full recovery on ext4
+
+`Options.RecoveryCapacity` is an opt-in for `Full` with `IndexBTree`. It
+guarantees capacity for the engine to replay an eligible, intact selected cut
+and release the handle, even when the database filesystem cannot allocate
+another block or inode. It does not guarantee that the application can publish
+another write after Open.
+
+**Size and provision before relying on protection.** Set both
+`RecoveryCapacity.MaxUserSequence` and `MaxKeyBytes`. Call `ArenaBytes()` on
+those limits to obtain the minimum length. Under exclusive ownership, with
+the database closed (or in an otherwise empty database directory), create
+one private, single-link `0600` regular file named `.tarp-recovery` on the
+database filesystem. Write ordinary bytes through that length and sync the
+file. Additional length must be in 64 KiB units. Sparse truncation, unwritten
+`fallocate` extents, and a check of free space do not establish capacity.
+
+Open with the chosen recovery limits to enroll, using `OpenExisting` if
+the database must already exist. Initialization, or a validated first
+Open of an existing database, durably records both limits in `CURRENT`.
+Enrollment requires ordinary space for the arena, its metadata, and the
+selector publication. A failed enrollment does not certify the database;
+if selection is uncertain, reopen with the same settings to resolve it.
+Only subsequent, already enrolled reopens get the allocation guarantee.
+
+**Limits and platform.** The profile requires amd64 or arm64 Linux and
+private local ext4 with 4 KiB blocks, initialized extents, `data=ordered`,
+`nodelalloc`, `noatime`, an existing journal, normal barriers, and honest
+flushes. Do not use quotas, bigalloc, inline data, DAX, encryption, sharing,
+concurrent filesystem edits, filesystem snapshots, or online resize. Tarp
+checks the arena's file type, link count, allocation unit, and initialized
+extent coverage. The operator is responsible for the mount and device
+conditions. This is not a physical-device power-loss qualification, a RAM
+or time bound, or a guarantee against DATA damage and other I/O failures.
+
+The sequence cap is a conservative lifetime write limit, not a live-key
+limit. Each selected user mutation spends a sequence, including overwrites
+of the same key and Deletes; compaction does not reset it. `MaxKeyBytes`
+applies to every encoded key still present in selected DATA, including
+obsolete history. The arena covers overlapping sort runs, the bulk B+tree
+pager and allocation log, and overlapping level streams in 64 KiB units.
+The resulting minimum can substantially exceed the scratch observed for a
+particular cut. Plan for the intended database lifetime and independently
+check ordinary record, value-cache, and B+tree memory options. This profile
+is not intended to size an unbounded or high-churn deployment.
+
+**Reopen and maintenance.** An enrolled `Full` Open validates the selected
+MANIFEST and entire DATA cut, without loading or inspecting INDEX contents
+and without falling back to an earlier frontier. It uses the existing
+arena extents and never grows, truncates, or releases them; each new process
+starts with no scratch mappings. Recovery may trim an uncommitted active
+suffix or retire unreachable ordinary files, but it does not publish a
+new `CURRENT`. It leaves same-database INDEX names alone, even if the
+objects at those names are missing or unusable.
+
+Ordinary, batch, and staged writes that would exceed the envelope are
+refused with `ErrRecoveryCapacity` before selection. Explicit checkpoint,
+compaction, backup, parity, normal writes, and staging still need ordinary
+capacity; they cannot spend the arena's physical provision. Runtime pager
+scratch also uses the arena. Pins or transactions may exhaust its logical
+space for the current handle, but cannot reduce the next Open's allowance.
+Automatic compaction, parity, and catalog rebasing are off for enrolled
+handles. `Close` releases resources without an automatic INDEX checkpoint
+or parity pass. No new or mandatory application startup write is protected.
+
+**Reconfiguration and backups.** Supply the same recorded limits on every
+Open, even if the arena is missing. A missing, thin, or incompatible
+provision, omitted limits, or different limits refuses the Open explicitly.
+Other tuning must remain compatible with `Full`, `IndexBTree`, and the
+selected records. Never edit or remove provisioned files while the database
+is in use. A deficient arena can be reprovisioned while closed for the
+same recorded limits. To change limits or leave the profile, back up and
+restore to another directory with ordinary space. A backup carries the
+selected DATA and sequence, not the arena or enrollment; provision and
+enroll the restored database separately if desired. Unenrolled stores and
+portable backups keep their ordinary format. Do not open an enrolled
+directory with an older binary that does not implement this profile.
+
 A successful new `Open` includes durable directory/lock/catalog initialization.
 The owner syncs the immediate parent even if another caller created the empty
 directory, so existing-but-not-yet-durable directory creation is not overlooked.

@@ -6,12 +6,60 @@ import (
 	"errors"
 	"hash/crc32"
 	"io"
+	"math"
 
 	"github.com/anaregdesign/tarp/internal/index"
 )
 
 func (t *tree) BulkWorkspace() (directory string, bytes int64) {
 	return t.p.dir, t.p.budget / 4
+}
+
+const levelRecordHeaderBytes = 29
+
+// BulkScratchBytes bounds the pager, allocation log, and two overlapping level
+// streams of a fresh BuildSorted, before rounding to filesystem units.
+func BulkScratchBytes(records, maxKey int64) (int64, bool) {
+	if records == 0 {
+		return 0, true
+	}
+	inline := min(maxKey, maxInline)
+	cellKey := inline
+	if maxKey > maxInline {
+		cellKey += 16 // length and overflow pointer
+	}
+	divRoundUp := func(n, d int64) int64 { return (n-1)/d + 1 }
+	// Count cells without compression, reserving even the largest common prefix.
+	payload := pageSize - header - inline
+	leaves := divRoundUp(records, payload/(3+cellKey+addressSize))
+	fanout := 1 + payload/(3+cellKey+8)
+	const pageAndID = pageSize + 8
+	const maxPages = math.MaxInt64 / pageAndID
+	pages := leaves
+	if pages > maxPages {
+		return 0, false
+	}
+	for level := leaves; level > 1; {
+		level = divRoundUp(level, fanout)
+		if level > maxPages-pages {
+			return 0, false
+		}
+		pages += level
+	}
+	if maxKey > maxInline {
+		overflow := divRoundUp(maxKey-inlinePrefixBytes, pageSize-header)
+		copies := (maxPages - pages) / overflow
+		// Each live key can own a chain, as can each noninitial leaf separator.
+		if records > copies || leaves-1 > copies-records {
+			return 0, false
+		}
+		pages += (records + leaves - 1) * overflow
+	}
+	levels := 2 * leaves * (levelRecordHeaderBytes + inline)
+	if pages > (math.MaxInt64-levels)/pageAndID {
+		return 0, false
+	}
+	return pages*pageAndID + levels, true
 }
 
 // A packed page is assembled in memory while sorted records arrive. Keep
@@ -77,14 +125,14 @@ func (l *level) add(boundary keyRef, id uint64) error {
 		l.file = f
 		l.out = bufio.NewWriterSize(f, 4096)
 	}
-	var b [29 + maxInline]byte
+	var b [levelRecordHeaderBytes + maxInline]byte
 	n := len(boundary.inline)
 	b[4] = byte(n)
 	order.PutUint64(b[5:], id)
 	order.PutUint64(b[13:], boundary.length)
 	order.PutUint64(b[21:], boundary.tail)
-	copy(b[29:], boundary.inline)
-	record := b[:29+n]
+	copy(b[levelRecordHeaderBytes:], boundary.inline)
+	record := b[:levelRecordHeaderBytes+n]
 	order.PutUint32(b[:4], crc32.Checksum(record[4:], crcTable))
 	_, err := l.out.Write(record)
 	if err == nil {
@@ -106,22 +154,23 @@ func (l *level) all(visit func(cell) error) error {
 		return err
 	}
 	rd := bufio.NewReaderSize(io.NewSectionReader(l.file, 0, l.file.size), 4096)
-	var b [29 + maxInline]byte
+	var b [levelRecordHeaderBytes + maxInline]byte
 	for i := uint64(1); i < l.count; i++ {
-		if _, err := io.ReadFull(rd, b[:29]); err != nil {
+		if _, err := io.ReadFull(rd, b[:levelRecordHeaderBytes]); err != nil {
 			return err
 		}
 		n := int(b[4])
 		if n > maxInline {
 			return errPage
 		}
-		if _, err := io.ReadFull(rd, b[29:29+n]); err != nil {
+		recordEnd := levelRecordHeaderBytes + n
+		if _, err := io.ReadFull(rd, b[levelRecordHeaderBytes:recordEnd]); err != nil {
 			return err
 		}
-		if order.Uint32(b[:4]) != crc32.Checksum(b[4:29+n], crcTable) {
+		if order.Uint32(b[:4]) != crc32.Checksum(b[4:recordEnd], crcTable) {
 			return errPage
 		}
-		ref := keyRef{inline: string(b[29 : 29+n]), length: order.Uint64(b[13:21]), tail: order.Uint64(b[21:29])}
+		ref := keyRef{inline: string(b[levelRecordHeaderBytes:recordEnd]), length: order.Uint64(b[13:21]), tail: order.Uint64(b[21:29])}
 		if err := visit(cell{key: ref, child: order.Uint64(b[5:13])}); err != nil {
 			return err
 		}

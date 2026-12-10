@@ -25,6 +25,7 @@ PARITY-<32 lowercase UUID hex>-<16 lowercase DATA ID hex>
 INDEX-<32 lowercase UUID hex>-<16 lowercase nonzero ID hex>
 .tarp-current-<32 lowercase UUID hex>-<random>.tmp
 .tarp-work/
+.tarp-recovery (optional)
 ```
 
 DATA segment, MANIFEST and INDEX file IDs share one allocation space and do not wrap. Recognized names are inspected
@@ -33,6 +34,11 @@ unselected partially written header; unknown objects are not garbage. `CURRENT`
 alone selects the authoritative catalog. `.tarp-work/` is a reserved directory
 for process-private scratch. Backup excludes it, INDEX, PARITY, LOCK, unselected objects and
 temporary files, and adds one `BACKUP` metadata file.
+The optional `.tarp-recovery` is a preprovisioned, fixed-length scratch file for
+[capacity-protected Full recovery](durability.md#capacity-protected-full-recovery-on-ext4).
+It has no encoded format or authoritative contents, is never retired as
+garbage, and is not included in backups. The authoritative enrollment and
+its bounds reside in `CURRENT`, independently of the presence of the arena.
 
 ## DATA segment header: 64 bytes
 
@@ -124,11 +130,18 @@ the DATA bytes plus 200 bytes of metadata.
 | 80 | 8 | Active log segment ID |
 | 88 | 8 | Active committed end offset (exclusive, in bytes), at least 64 |
 | 96 | 8 | Last user sequence; initial value zero |
-| 104 | 20 | Reserved |
+| 104 | 8 | Recovery capacity maximum user sequence, zero when not enrolled |
+| 112 | 8 | Recovery capacity maximum encoded key bytes, zero when not enrolled |
+| 120 | 4 | Reserved |
 | 124 | 4 | CRC32C of bytes [0,124) |
 
 Batch writes append consecutive ordinary records in one segment. One frontier
 publication selects the byte offset immediately after the final record and its inclusive user sequence.
+The recovery limits must both be zero or both be positive. The maximum
+sequence must cover the selected sequence. Enrollment leaves the selected
+DATA and catalog unchanged, and subsequent publications retain the same
+limits. A portable backup clears the two fields, so restoring it does not
+implicitly select a physical reservation.
 
 Existing selected sealed segment lengths must match exactly. Active physical
 length must be at least its committed end; only a suffix strictly beyond that

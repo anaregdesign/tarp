@@ -44,6 +44,41 @@ func openPublicDB(t *testing.T, dir string, opts tarp.Options) *tarp.DB {
 	return db
 }
 
+func TestRecoveryCapacityEnrollmentCannotBeBypassed(t *testing.T) {
+	dir := t.TempDir()
+	db := openPublicDB(t, dir, tarp.Options{})
+	if err := db.Put([]byte("k"), []byte("accepted")); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	profile := tarp.RecoveryCapacity{MaxUserSequence: 2, MaxKeyBytes: 4}
+	options := tarp.Options{RecoveryCapacity: profile}
+	if db, err := tarp.OpenExisting(t.Context(), dir, options); db != nil || !errors.Is(err, tarp.ErrRecoveryCapacity) {
+		t.Fatalf("unprovisioned enrollment: %v, %v", db, err)
+	}
+	current := filepath.Join(dir, "CURRENT")
+	before, err := os.ReadFile(current)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, ".tarp-recovery")
+	if err := os.WriteFile(path, []byte("provisioned"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if db, err := tarp.OpenExisting(t.Context(), dir, tarp.Options{}); db != nil || !errors.Is(err, tarp.ErrRecoveryCapacity) {
+		t.Fatalf("enrollment bypass: %v, %v", db, err)
+	}
+	options.OpenValidation = tarp.Indexed
+	if db, err := tarp.OpenExisting(t.Context(), dir, options); db != nil || !errors.Is(err, tarp.ErrInvalidOptions) {
+		t.Fatalf("protected Indexed Open: %v, %v", db, err)
+	}
+	if after, err := os.ReadFile(current); err != nil || !bytes.Equal(before, after) {
+		t.Fatalf("failed enrollment changed CURRENT: %v", err)
+	}
+}
+
 func TestOpenExistingRequiresInitializedDirectory(t *testing.T) {
 	missing := filepath.Join(t.TempDir(), "missing")
 	if db, err := tarp.OpenExisting(t.Context(), missing, tarp.Options{}); db != nil || !errors.Is(err, os.ErrNotExist) {

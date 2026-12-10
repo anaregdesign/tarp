@@ -651,6 +651,9 @@ func validateBackupImage(ctx context.Context, dir string, verify imageVerifier) 
 	if errors.Is(err, format.ErrUnsupported) {
 		return nil, fmt.Errorf("%w: backup selected an incompatible CURRENT", ErrCorrupt)
 	}
+	if err == nil && img.Current.Recovery.Enabled() {
+		return nil, fmt.Errorf("%w: backup CURRENT carries local recovery enrollment", ErrCorrupt)
+	}
 	return img, err
 }
 

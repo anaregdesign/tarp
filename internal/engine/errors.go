@@ -25,6 +25,7 @@ var (
 	ErrUnsupportedFormat   = errors.New("tarp: unsupported format")
 	ErrUnsupportedPlatform = errors.New("tarp: unsupported platform")
 	ErrNoSpace             = errors.New("tarp: insufficient storage space")
+	ErrRecoveryCapacity    = storage.ErrRecoveryCapacity
 	ErrBusy                = errors.New("tarp: maintenance operation already active")
 	ErrCommitUncertain     = errors.New("tarp: commit outcome uncertain")
 )
