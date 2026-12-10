@@ -36,7 +36,7 @@ func (s *Store) ReservedPublicationEnabled() bool { return s.reserveEnrolled }
 
 func (s *Store) CheckReserveLayout() error {
 	if s.ReservedPublicationEnabled() {
-		return reserveRefusal("the provisioned active DATA and catalog cannot be replaced")
+		return reserveRefusal("operation cannot preserve the publication reserve layout")
 	}
 	return nil
 }
@@ -44,9 +44,14 @@ func (s *Store) CheckReserveLayout() error {
 func checkReserveHeadroom(f format.Frontier) error {
 	r := f.Reserve
 	if f.ActiveCommittedEndOffset > r.DataEnd ||
-		uint64(r.BatchBytes)*uint64(r.Remaining) > uint64(r.DataEnd-f.ActiveCommittedEndOffset) {
+		heldPublicationBytes(r) > uint64(r.DataEnd-f.ActiveCommittedEndOffset) {
 		return reserveRefusal("would consume reserved active DATA bytes")
 	}
+	return checkReserveCounters(f)
+}
+
+func checkReserveCounters(f format.Frontier) error {
+	r := f.Reserve
 	if f.LastUserSequence > f.Recovery.MaxUserSequence ||
 		uint64(r.Remaining)*format.ReservedBatchMaxRecords > f.Recovery.MaxUserSequence-f.LastUserSequence {
 		return reserveRefusal("would consume reserved user sequences")
@@ -55,6 +60,85 @@ func checkReserveHeadroom(f format.Frontier) error {
 		return reserveRefusal("would consume reserved publication generations")
 	}
 	return nil
+}
+
+func heldPublicationBytes(r format.PublicationReserve) uint64 {
+	return uint64(r.BatchBytes) * uint64(r.Remaining)
+}
+
+// StagedTailBytes is the most padding a staged commit can add to its last log.
+func (s *Store) StagedTailBytes() uint64 {
+	if !s.ReservedPublicationEnabled() {
+		return 0
+	}
+	return heldPublicationBytes(s.Current.Reserve) + format.ReservedDataBlockBytes - 1
+}
+
+// CheckReservedLayoutAdvance checks the two counters before private output.
+// With no reserve, the ordinary callers' existing limits apply.
+func (s *Store) CheckReservedLayoutAdvance(last uint64) error {
+	c := s.Current
+	if !c.Reserve.Enabled() {
+		return nil
+	}
+	if c.PublicationGeneration == math.MaxUint64 {
+		return reserveRefusal("publication generation exhausted")
+	}
+	c.PublicationGeneration++
+	c.LastUserSequence = last
+	return checkReserveCounters(c)
+}
+
+func (s *Store) planReservedLayout(c format.Frontier) (format.Frontier, error) {
+	prior := s.Current
+	if c.Reserve != prior.Reserve || c.Recovery != prior.Recovery ||
+		c.LastUserSequence < prior.LastUserSequence || c.PublicationGeneration == 0 ||
+		c.PublicationGeneration-1 != prior.PublicationGeneration || c.ActiveCommittedEndOffset < format.SegmentHeaderBytes {
+		return format.Frontier{}, reserveRefusal("layout publication changed the reserve or did not advance the generation")
+	}
+	if err := checkReserveCounters(c); err != nil {
+		return format.Frontier{}, err
+	}
+	if c.ActiveID != prior.ActiveID {
+		const block = format.ReservedDataBlockBytes
+		ceiling := s.Config.TargetSegmentBytes / block * block
+		room := ceiling - c.ActiveCommittedEndOffset
+		hold := heldPublicationBytes(c.Reserve)
+		if room < 0 || hold > uint64(room) {
+			return format.Frontier{}, reserveRefusal("last candidate DATA cannot fit the reserved tail")
+		}
+		end := c.ActiveCommittedEndOffset + int64(hold)
+		c.Reserve.DataEnd = end + (block-end%block)%block
+	} else if c.ActiveCommittedEndOffset != prior.ActiveCommittedEndOffset || c.LastUserSequence != prior.LastUserSequence {
+		return format.Frontier{}, reserveRefusal("layout publication cannot change a reused active prefix")
+	}
+	return c, checkReserveHeadroom(c)
+}
+
+type reservedLayout struct {
+	ctx    context.Context
+	active *os.File
+}
+
+func (s *Store) prepareReservedLayout(ctx context.Context, c format.Frontier, active *os.File, point string) (format.Frontier, error) {
+	c, err := s.planReservedLayout(c)
+	if err != nil {
+		return c, err
+	}
+	if active.Name() != filepath.Join(s.Dir, DataName(c.UUID, c.ActiveID)) {
+		return format.Frontier{}, reserveRefusal("candidate active DATA identity does not match its provision")
+	}
+	// The directory still owns the two verified selectors and the arenas.
+	// Only DATA ownership moves; the previous active extent stays untouched.
+	if c.ActiveID == s.Current.ActiveID {
+		err = platform.VerifyInitializedFile(ctx, active, c.Reserve.DataEnd)
+	} else {
+		err = s.fillReservedExtent(ctx, active, c.ActiveCommittedEndOffset, c.Reserve.DataEnd, point)
+	}
+	if err != nil {
+		return format.Frontier{}, fault("reserve.layout.data", publication.NotApplied, false, fmt.Errorf("%w: %w", ErrPublicationReserve, err))
+	}
+	return c, nil
 }
 
 func (s *Store) planReservedAppend(size int64, last uint64, reserved bool) (format.Frontier, error) {

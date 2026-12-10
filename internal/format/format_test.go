@@ -294,6 +294,33 @@ func TestDecodeFrontierRecoveryEnvelope(t *testing.T) {
 	}
 }
 
+func TestCatalogSealsReservedLogAtAuthenticatedPhysicalLength(t *testing.T) {
+	entry := CatalogEntry{ID: 2, Kind: RawLogKind, Bytes: 145, PhysicalBlocks: 2,
+		FirstSequence: 1, LastSequence: 1, DataFileDigest: [32]byte{1}}
+	c := Catalog{ActiveID: 3, Entries: []CatalogEntry{entry}}
+	frontier := Frontier{ActiveID: 3, ActiveCommittedEndOffset: SegmentHeaderBytes, LastUserSequence: 1}
+	got, err := DecodeCatalog(EncodeCatalog(c))
+	if err != nil || len(got.Entries) != 1 || got.Entries[0] != entry || got.Entries[0].PhysicalBytes() != 8192 {
+		t.Fatalf("padded log round trip: %+v, %v", got, err)
+	}
+	if _, err := got.ActiveEntry(frontier); !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("unenrolled selector accepted a padded log: %v", err)
+	}
+	frontier.Reserve = PublicationReserve{DataEnd: 4096, BatchBytes: 388}
+	if _, err := got.ActiveEntry(frontier); err != nil {
+		t.Fatalf("reserved selector could not select a padded log: %v", err)
+	}
+	for _, invalid := range []CatalogEntry{
+		{ID: 2, Kind: RawLogKind, Bytes: 8192, PhysicalBlocks: 2, FirstSequence: 1, LastSequence: 1, DataFileDigest: [32]byte{1}},
+		{ID: 2, Kind: CleanedLogKind, Bytes: 145, PhysicalBlocks: 2, FirstSequence: 1, LastSequence: 1, DataFileDigest: [32]byte{1}},
+	} {
+		c.PrunedThroughSequence, c.Entries[0] = 1, invalid
+		if _, err := DecodeCatalog(EncodeCatalog(c)); !errors.Is(err, ErrCorrupt) {
+			t.Fatalf("accepted invalid padded log %+v: %v", invalid, err)
+		}
+	}
+}
+
 func TestDecodeFrontierReservedPublication(t *testing.T) {
 	full := Frontier{PublicationGeneration: 5, ManifestID: 2, ActiveID: 1,
 		ActiveCommittedEndOffset: 512, LastUserSequence: 7,

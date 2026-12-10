@@ -325,14 +325,37 @@ Ordinary single and batch appends, including typed writes, use the same
 selector pair without spending a batch. They may use alignment slack and
 unused bytes or sequences from consumed batches, but cannot reduce the
 remaining allowance or rotate the active DATA. Ordinary runtime index
-mutations are not capacity-protected and can require reopen. Compaction,
-staged apply, explicit INDEX checkpoint/refresh, and parity publication
-cannot change the layout of an enrolled store, including after exhaustion.
-Backup needs ordinary destination space and copies only selected DATA
-prefixes, clearing both enrollments. There is no in-place renewal or
-unenrollment. To resize, renew or change layout, back up and restore to
-another directory and provision again with ordinary space. v0.20.0 does not
-read the reserved frontier variant.
+mutations are not capacity-protected and can require reopen.
+
+`ApplyStaged` (including with leases) and `CompactByKey` may change the
+layout with ordinary capacity, without spending a slot. A layout change
+holds both cuts until one selector exchange selects the new MANIFEST and
+active extent. A new active extent is initialized through its committed end
+plus the bytes for remaining batches, rounded up to 4 KiB. The original
+`ForegroundBytes` is not carried over. In staged apply the last candidate
+log and this tail must fit `TargetSegmentBytes`; the DATA lease includes
+the tail and alignment overhead. The old nonempty active log is sealed
+without truncating it. Its surplus physical bytes are not selected DATA
+and remain allocated until the file retires. A padded sealed log does not
+support parity reconstruction.
+
+`CompactByKey` can reuse a header-only active extent. Otherwise it copies
+the captured prefix and selects a new header-only active with the checkpoint,
+without a separate rotation. If another write changes the captured frontier
+before selection, the checkpoint refuses `NotApplied`. Old DATA stays
+readable through existing snapshot pins. An uncertain selection fences the
+handle and keeps the candidate files for Full recovery. After a staged
+mutation attempt or a published checkpoint, reopen before `ApplyReserved`.
+These operations neither renew the finite allowance nor guarantee ordinary
+staging or compaction under disk pressure.
+
+Source-order `Compact`, ordinary rotation, explicit INDEX checkpoint/refresh,
+and explicit parity publication remain unsupported on a reserved store,
+including after exhaustion. Backup needs ordinary destination space and
+copies only selected DATA prefixes, clearing both enrollments. There is no
+in-place renewal or unenrollment. To resize the allowance or renew it, back
+up and restore to another directory and provision again with ordinary
+space. v0.20.0 does not read the reserved frontier variant.
 
 A successful new `Open` includes durable directory/lock/catalog initialization.
 The owner syncs the immediate parent even if another caller created the empty

@@ -36,7 +36,7 @@ type StagedAppend struct {
 }
 
 func (s *Store) BeginStagedAppend() (*StagedAppend, error) {
-	if err := s.CheckReserveLayout(); err != nil {
+	if err := s.CheckReservedLayoutAdvance(s.Current.LastUserSequence); err != nil {
 		return nil, err
 	}
 	if err := s.checkSequence(0); err != nil {
@@ -59,6 +59,9 @@ func (a *StagedAppend) Append(kind uint8, key, value []byte, attempt *commitstat
 		return Location{}, fault("staged.sequence", publication.NotApplied, false, errors.New("storage: sequence exhausted"))
 	}
 	if err := a.store.Config.RecoveryCapacity.checkSequence(a.last + 1); err != nil {
+		return Location{}, err
+	}
+	if err := a.store.CheckReservedLayoutAdvance(a.last + 1); err != nil {
 		return Location{}, err
 	}
 	if err := a.store.Config.RecoveryCapacity.checkKeyBytes(len(key)); err != nil {
@@ -196,6 +199,13 @@ func (a *StagedAppend) Publish(ctx context.Context, healthy func() error, attemp
 	var previousEntry format.CatalogEntry
 	if candidate.ActiveCommittedEndOffset > format.SegmentHeaderBytes {
 		previousEntry = stagedLogEntry(previous, s.sealedThroughSequence()+1, candidate.LastUserSequence)
+		if candidate.Reserve.DataEnd > previousEntry.Bytes {
+			blocks := candidate.Reserve.DataEnd / format.ReservedDataBlockBytes
+			if blocks > math.MaxUint32 {
+				return 0, reserveRefusal("old active DATA physical length cannot be sealed in this layout")
+			}
+			previousEntry.PhysicalBlocks = uint32(blocks)
+		}
 		inserted = make([]format.CatalogEntry, 1, len(a.sealed)+1)
 		inserted[0] = previousEntry
 		inserted = append(inserted, a.sealed...)
@@ -205,10 +215,14 @@ func (a *StagedAppend) Publish(ctx context.Context, healthy func() error, attemp
 	candidate.PublicationGeneration++
 	candidate.ActiveID, catalog.ActiveID = active.ID, active.ID
 	candidate.ActiveCommittedEndOffset, candidate.LastUserSequence = active.Size.Load(), a.last
+	var layout *reservedLayout
+	if s.ReservedPublicationEnabled() {
+		layout = &reservedLayout{ctx: ctx, active: a.fd}
+	}
 	// The MANIFEST directory sync also makes all staged DATA names durable
 	// before the replacement CURRENT can select them.
 	attempt.Begin(commitstats.CurrentPublication)
-	err := s.publishStagedCatalogAppend(catalog, inserted, candidate)
+	err := s.publishStagedCatalogAppend(catalog, inserted, candidate, layout)
 	if err != nil {
 		var failure *Fault
 		if errors.As(err, &failure) {

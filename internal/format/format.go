@@ -383,8 +383,16 @@ type CatalogEntry struct {
 	ID                          uint64
 	Bytes                       int64
 	Kind                        uint32
+	PhysicalBlocks              uint32 // Exact length in 4 KiB blocks, or zero when physical and selected lengths agree.
 	FirstSequence, LastSequence uint64
 	DataFileDigest              [sha256.Size]byte
+}
+
+func (f CatalogEntry) PhysicalBytes() int64 {
+	if f.PhysicalBlocks != 0 {
+		return int64(f.PhysicalBlocks) * ReservedDataBlockBytes
+	}
+	return f.Bytes
 }
 
 // HasPhysicalFile reports whether this catalog entry names a DATA file.
@@ -505,7 +513,8 @@ func encodeCatalogPayload(c Catalog) []byte {
 func putCatalogEntry(b []byte, f CatalogEntry) {
 	order.PutUint64(b, f.ID)
 	order.PutUint64(b[8:], uint64(f.Bytes))
-	order.PutUint64(b[16:], uint64(f.Kind))
+	order.PutUint32(b[16:], f.Kind)
+	order.PutUint32(b[20:], f.PhysicalBlocks)
 	order.PutUint64(b[24:], f.FirstSequence)
 	order.PutUint64(b[32:], f.LastSequence)
 	copy(b[40:72], f.DataFileDigest[:])
@@ -571,12 +580,13 @@ func decodeCatalogPayload(p []byte) (Catalog, error) {
 	}
 	c.Entries = make([]CatalogEntry, 0, len(entries)/catalogEntryBytes)
 	for q := entries; len(q) != 0; q = q[catalogEntryBytes:] {
-		id, n, kind := order.Uint64(q), order.Uint64(q[8:]), order.Uint64(q[16:])
+		id, n, kind := order.Uint64(q), order.Uint64(q[8:]), order.Uint32(q[16:])
 		first, last := order.Uint64(q[24:]), order.Uint64(q[32:])
 		if kind != SnapshotKind && kind != RawLogKind && kind != CleanedLogKind || n > math.MaxInt64 {
 			return c, bad("catalog entry kind or size")
 		}
-		c.Entries = append(c.Entries, CatalogEntry{ID: id, Bytes: int64(n), Kind: uint32(kind), FirstSequence: first, LastSequence: last, DataFileDigest: [32]byte(q[40:72])})
+		c.Entries = append(c.Entries, CatalogEntry{ID: id, Bytes: int64(n), Kind: kind, PhysicalBlocks: order.Uint32(q[20:]),
+			FirstSequence: first, LastSequence: last, DataFileDigest: [32]byte(q[40:72])})
 	}
 	return c, nil
 }
@@ -587,6 +597,9 @@ func ValidateCatalog(c Catalog) error {
 	seen := map[uint64]bool{c.ActiveID: true, c.Index.ID: true}
 	previous := c.CheckpointCutoffSequence
 	for _, entry := range c.Entries {
+		if entry.PhysicalBlocks != 0 && (entry.Kind != RawLogKind || entry.PhysicalBytes() <= entry.Bytes) {
+			return bad("catalog padded log length or kind")
+		}
 		if entry.ID == 0 {
 			if entry.Kind != CleanedLogKind || entry.Bytes != 0 || entry.DataFileDigest != [32]byte{} {
 				return bad("empty cleaned interval")

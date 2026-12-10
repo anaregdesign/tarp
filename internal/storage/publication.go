@@ -23,7 +23,7 @@ var errCatalogChanged = errors.New("storage: catalog changed while preparing cle
 func (s *Store) publishCatalogFor(catalog format.Catalog, candidate format.Frontier, actor string, offGate func(func() error) error) (result error) {
 	entries := CatalogEntries{catalogFromSlice(catalog.Entries)}
 	catalog.Entries = nil
-	return s.publishCatalogBase(catalog, entries, candidate, actor, offGate)
+	return s.publishCatalogBase(catalog, entries, candidate, actor, offGate, nil)
 }
 
 const rebaseCatalogAt = 128
@@ -38,10 +38,11 @@ func (s *Store) CatalogEditBytes() uint64 {
 
 // StagedCatalogBytes bounds metadata for a staged append at the current cut.
 func (s *Store) StagedCatalogBytes() uint64 {
+	selector := uint64(s.Current.EncodedBytes())
 	if len(s.catalogChain) > maxCatalogEdits {
-		return format.CatalogEncodedBytes(s.catalogEntries.Len()+format.MaxStagedCatalogEntries) + format.FrontierBytes
+		return format.CatalogEncodedBytes(s.catalogEntries.Len()+format.MaxStagedCatalogEntries) + selector
 	}
-	return format.MaxStagedCatalogEditBytes + format.FrontierBytes
+	return format.MaxStagedCatalogEditBytes + selector
 }
 
 func (s *Store) NeedsCatalogRebase() bool { return len(s.catalogChain) > rebaseCatalogAt }
@@ -54,15 +55,15 @@ func (s *Store) RebaseCatalog(offGate func(func() error) error) error {
 	}
 	candidate := s.Current
 	candidate.PublicationGeneration++
-	err := s.publishCatalogBase(s.Catalog, s.catalogEntries, candidate, "catalog-rebase.", offGate)
+	err := s.publishCatalogBase(s.Catalog, s.catalogEntries, candidate, "catalog-rebase.", offGate, nil)
 	if err == errCatalogChanged {
 		return nil
 	}
 	return err
 }
 
-func (s *Store) publishCatalogBase(catalog format.Catalog, entries CatalogEntries, candidate format.Frontier, actor string, offGate func(func() error) error) error {
-	return s.publishCatalogObject(catalog, entries, candidate, actor, offGate, false, func() []byte {
+func (s *Store) publishCatalogBase(catalog format.Catalog, entries CatalogEntries, candidate format.Frontier, actor string, offGate func(func() error) error, layout *reservedLayout) error {
+	return s.publishCatalogObject(catalog, entries, candidate, actor, offGate, layout, false, func() []byte {
 		materialized := catalog
 		materialized.Entries = entries.Slice(0, entries.Len())
 		return format.EncodeCatalog(materialized)
@@ -75,12 +76,12 @@ func (s *Store) publishCatalogEdit(catalog format.Catalog, start, remove int, in
 	// Keep recovery bounded even if foreground rotations continually supersede
 	// background rebasing or the background worker could not write its base.
 	if len(s.catalogChain) > maxCatalogEdits {
-		return s.publishCatalogBase(catalog, entries, candidate, actor, offGate)
+		return s.publishCatalogBase(catalog, entries, candidate, actor, offGate, nil)
 	}
 	edit := format.CatalogEdit{PreviousID: s.Current.ManifestID, PreviousDigest: s.Current.ManifestDigest,
 		Start: start, Remove: remove, Catalog: catalog}
 	edit.Catalog.Entries = inserted
-	return s.publishCatalogObject(catalog, entries, candidate, actor, offGate, true, func() []byte {
+	return s.publishCatalogObject(catalog, entries, candidate, actor, offGate, nil, true, func() []byte {
 		return format.EncodeCatalogEdit(edit)
 	})
 }
@@ -89,12 +90,12 @@ func (s *Store) publishCatalogMetadata(catalog format.Catalog, candidate format.
 	return s.publishCatalogEdit(catalog, s.catalogEntries.Len(), 0, nil, candidate, actor, nil)
 }
 
-func (s *Store) publishStagedCatalogAppend(catalog format.Catalog, inserted []format.CatalogEntry, candidate format.Frontier) error {
+func (s *Store) publishStagedCatalogAppend(catalog format.Catalog, inserted []format.CatalogEntry, candidate format.Frontier, layout *reservedLayout) error {
 	const actor = "staged."
 	start := s.catalogEntries.Len()
 	entries := s.catalogEntries.splice(start, 0, inserted)
 	if len(s.catalogChain) > maxCatalogEdits {
-		return s.publishCatalogBase(catalog, entries, candidate, actor, nil)
+		return s.publishCatalogBase(catalog, entries, candidate, actor, nil, layout)
 	}
 	editCatalog := catalog
 	editCatalog.Entries = inserted
@@ -102,13 +103,22 @@ func (s *Store) publishStagedCatalogAppend(catalog format.Catalog, inserted []fo
 		PreviousID: s.Current.ManifestID, PreviousDigest: s.Current.ManifestDigest,
 		Start: start, Catalog: editCatalog, StagedAppend: true,
 	}
-	return s.publishCatalogObject(catalog, entries, candidate, actor, nil, true, func() []byte {
+	return s.publishCatalogObject(catalog, entries, candidate, actor, nil, layout, true, func() []byte {
 		return format.EncodeCatalogEdit(edit)
 	})
 }
 
-func (s *Store) publishCatalogObject(catalog format.Catalog, entries CatalogEntries, candidate format.Frontier, actor string, offGate func(func() error) error, incremental bool, encode func() []byte) (result error) {
-	if err := s.CheckReserveLayout(); err != nil {
+func (s *Store) publishCatalogObject(catalog format.Catalog, entries CatalogEntries, candidate format.Frontier, actor string, offGate func(func() error) error, layout *reservedLayout, incremental bool, encode func() []byte) (result error) {
+	if layout != nil {
+		if !s.ReservedPublicationEnabled() || offGate != nil {
+			return reserveRefusal("reserved layout requires uninterrupted writer ownership")
+		}
+		var err error
+		candidate, err = s.prepareReservedLayout(layout.ctx, candidate, layout.active, actor+"reserve.data")
+		if err != nil {
+			return err
+		}
+	} else if err := s.CheckReserveLayout(); err != nil {
 		return err
 	}
 	id, err := s.allocateID()
@@ -179,8 +189,17 @@ func (s *Store) publishCatalogObject(catalog format.Catalog, entries CatalogEntr
 		return err
 	}
 	candidate.ManifestID, candidate.ManifestDigest = id, digest
-	if err := s.publishFor(candidate, actor); err != nil {
-		return err
+	if layout != nil {
+		if err := layout.ctx.Err(); err != nil {
+			return err
+		}
+		if err := s.publishReserved(candidate, actor); err != nil {
+			return err
+		}
+	} else {
+		if err := s.publishFor(candidate, actor); err != nil {
+			return err
+		}
 	}
 	if !incremental {
 		for _, previous := range s.catalogChain {

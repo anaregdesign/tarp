@@ -58,6 +58,40 @@ func TestReservedAppendPreservesEachHeadroom(t *testing.T) {
 	expectReserveRefusal(t, err)
 }
 
+func TestReservedLayoutPlansOnlyInitializedHeadroom(t *testing.T) {
+	before := format.Frontier{
+		ActiveID: 2, ActiveCommittedEndOffset: 100, LastUserSequence: 4, PublicationGeneration: 10,
+		Recovery: format.RecoveryLimits{MaxUserSequence: 12, MaxKeyBytes: 32},
+		Reserve:  format.PublicationReserve{DataEnd: 8192, BatchBytes: 400, Remaining: 3},
+	}
+	s := &Store{Config: Config{TargetSegmentBytes: 8192}, Current: before}
+	c := before
+	c.PublicationGeneration++
+	reuse, err := s.planReservedLayout(c)
+	if err != nil || reuse != c {
+		t.Fatalf("unchanged active did not reuse its extent: %+v, %v", reuse, err)
+	}
+	c.ActiveID, c.ActiveCommittedEndOffset, c.LastUserSequence = 3, 2896, 6
+	next, err := s.planReservedLayout(c)
+	if err != nil || next.Reserve.DataEnd != 4096 || next.Reserve.Remaining != before.Reserve.Remaining ||
+		next.Reserve.BatchBytes != before.Reserve.BatchBytes || s.Current != before {
+		t.Fatalf("transfer did not hold the original count and byte limit: %+v, %v", next, err)
+	}
+	exceeds := c
+	exceeds.ActiveCommittedEndOffset = 6993
+	_, err = s.planReservedLayout(exceeds)
+	expectReserveRefusal(t, err)
+	exceeds = c
+	exceeds.LastUserSequence++
+	_, err = s.planReservedLayout(exceeds)
+	expectReserveRefusal(t, err)
+	exceeds = c
+	s.Current.PublicationGeneration = math.MaxUint64 - 3
+	exceeds.PublicationGeneration = s.Current.PublicationGeneration + 1
+	_, err = s.planReservedLayout(exceeds)
+	expectReserveRefusal(t, err)
+}
+
 func expectReserveRefusal(t *testing.T, err error) {
 	t.Helper()
 	var fault *Fault

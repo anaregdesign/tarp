@@ -172,7 +172,8 @@ The Full recovery limits must be present. The suffix is:
 The active physical length must match the initialized end exactly. The
 selected cut leaves byte headroom for the recorded maximum times the remaining
 count, two user sequences per remaining batch within the Full limit, and one
-generation per remaining batch. Ordinary appends preserve those bounds;
+generation per remaining batch. Ordinary appends and allowed layout
+publications preserve those bounds;
 reserved replacements advance the committed end, user sequence and generation
 and decrement the count in one selection. An ordinary portable backup emits
 the 128-byte variant with both enrollments cleared.
@@ -233,10 +234,24 @@ All 96 descriptor bytes are zero when no index checkpoint is selected. A present
 descriptor has a nonzero ID distinct from the active DATA, every sealed DATA
 and the selected MANIFEST. Recovery reserves this ID even if INDEX is missing.
 
-Exactly the declared number of 72-byte catalog entries follow. The first 40
-bytes hold five consecutive u64 fields giving the file ID, exact length, kind,
-first sequence and last sequence. The final 32 bytes hold SHA-256 of the
-complete sealed DATA, including the segment header. Physical entries require a
+Exactly the declared number of 72-byte catalog entries follow:
+
+| Entry offset | Bytes | Field |
+| ---: | ---: | --- |
+| 0 | 8 | DATA file ID |
+| 8 | 8 | Selected DATA length |
+| 16 | 4 | DATA kind |
+| 20 | 4 | Exact physical length in 4 KiB blocks, or zero when equal to selected length |
+| 24 | 8 | First user sequence |
+| 32 | 8 | Last user sequence |
+| 40 | 32 | SHA-256 of the selected DATA prefix, including the segment header |
+
+Only a sealed raw log selected by a reserved publication frontier may have
+a larger physical length. Staged append records the former active log's
+initialized extent without truncating it. Recovery requires exactly that
+physical length, checks the digest and records through the selected length,
+and ignores the suffix. A portable backup copies only the selected prefix
+and writes zero in the physical length field. Physical entries require a
 nonzero digest. Empty cleaned intervals have a zero digest.
 
 The layout fingerprint is SHA-256 of these concatenated bytes, in order:

@@ -82,9 +82,6 @@ func (db *DB) applyStaged(
 	if mutations == nil {
 		return nil
 	}
-	if err := db.store.CheckReserveLayout(); err != nil {
-		return operationError(stagedApplyOp, "admission", err)
-	}
 	if db.opts.IndexMode != IndexBTree {
 		return operationError(stagedApplyOp, "index", fmt.Errorf("%w: ApplyStaged requires IndexBTree", ErrInvalidOptions))
 	}
@@ -304,7 +301,8 @@ func (db *DB) acquireStagedDataLease(ctx context.Context, input *stagedInput, le
 	// missing Deletes can only remove bytes from that total.
 	payloadCapacity := uint64(db.opts.TargetSegmentBytes - format.SegmentHeaderBytes)
 	files := min(uint64(input.count), uint64(MaxStagedApplySegments), 1+2*(input.bytes/(payloadCapacity+1)))
-	lease.finish, err = lease.acquire(ctx, connection, input.bytes+files*format.SegmentHeaderBytes, files)
+	bound := input.bytes + files*format.SegmentHeaderBytes + db.store.StagedTailBytes()
+	lease.finish, err = lease.acquire(ctx, connection, bound, files)
 	if err != nil {
 		return err
 	}
@@ -348,6 +346,7 @@ func (db *DB) commitStagedInput(ctx context.Context, input *stagedInput, data *s
 	defer attempt.Stop()
 	stats := stagedWriteStats{segments: make(map[*storage.DataSegment]stagedSegmentStats)}
 	metadata := db.store.StagedCatalogBytes()
+	tail := db.store.StagedTailBytes()
 	var outputAllowance uint64
 	attempt.Begin(commitstats.DataAppend)
 	if err := input.replay(ctx, db.opts.MaxRecordBytes, func(kind uint8, key, value []byte) error {
@@ -367,7 +366,7 @@ func (db *DB) commitStagedInput(ctx context.Context, input *stagedInput, data *s
 			if err != nil {
 				return err
 			}
-			headroom := spaceAdd(db.cleanerWriteReserve(), spaceAdd(metadata, 4*4096))
+			headroom := spaceAdd(db.cleanerWriteReserve(), spaceAdd(metadata, tail+4*4096))
 			outputAllowance = available - min(available, headroom)
 		}
 		// Charge at most one new DATA header per surviving record. A final

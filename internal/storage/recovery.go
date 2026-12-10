@@ -124,11 +124,13 @@ func (image *Image) scanEntries(ctx context.Context, entries []format.CatalogEnt
 			}
 			return err
 		}
-		segment.Size.Store(physical)
 		var activeDigest hash.Hash
 		if entry.ID == image.Current.ActiveID {
+			segment.Size.Store(physical)
 			segment.activeDigest = sha256.New()
 			activeDigest = segment.activeDigest
+		} else {
+			segment.Size.Store(entry.Bytes)
 		}
 		var deletions int64
 		var visitErr error
@@ -479,7 +481,7 @@ func openSelectedForRead(path string, uuid [16]byte, entry format.CatalogEntry, 
 	if err != nil {
 		return nil, nil, 0, err
 	}
-	if st.Size() < entry.Bytes || !mayGrow && st.Size() != entry.Bytes {
+	if st.Size() < entry.Bytes || !mayGrow && st.Size() != entry.PhysicalBytes() {
 		return nil, nil, 0, fmt.Errorf("%w: selected file length", ErrCorrupt)
 	}
 	header = make([]byte, format.SegmentHeaderBytes)

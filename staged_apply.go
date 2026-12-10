@@ -71,9 +71,10 @@ func (db *DB) ApplyStagedWithInputLease(
 // Leave MaxInputBytes zero and AcquireInput nil to use ordinary spool limits.
 // When enabled, AcquireInput follows the ApplyStagedWithInputLease contract.
 // AcquireData receives a borrowed connection to the open database directory,
-// an encoded DATA byte upper bound (including segment headers), and a DATA
-// file count upper bound. Both bounds can include absent Deletes. The caller
-// can use the file count to account for allocation and rounding overhead.
+// a candidate DATA byte upper bound (including segment headers and any
+// transferred publication reserve), and a DATA file count upper bound. Both
+// bounds can include absent Deletes. The caller can use the file count to
+// account for allocation and rounding overhead.
 type StagedApplyLeases = engine.StagedApplyLeases
 
 // ApplyStagedWithLeases applies the same mutations as ApplyStaged with optional

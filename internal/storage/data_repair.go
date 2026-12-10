@@ -111,14 +111,23 @@ func (s *Store) repairSealedData(ctx context.Context, uuid [16]byte, entry forma
 			return false, errors.Join(statErr, fd.Close())
 		}
 		data = fd
-		if info.Size() == entry.Bytes {
+		if info.Size() == entry.PhysicalBytes() {
 			damage = verifySelectedDigest(ctx, fd, entry)
 			if damage == nil || (!errors.Is(damage, ErrCorrupt) && !errors.Is(damage, syscall.EIO)) {
 				return false, errors.Join(damage, fd.Close())
 			}
 		} else {
-			damage = fmt.Errorf("%w: expected %d bytes, found %d", ErrCorrupt, entry.Bytes, info.Size())
+			damage = fmt.Errorf("%w: expected %d bytes, found %d", ErrCorrupt, entry.PhysicalBytes(), info.Size())
 		}
+	}
+	// A former provisioned active log has no parity for its padded length.
+	// Do not replace it with an exact-length file that the MANIFEST would reject.
+	if entry.PhysicalBlocks != 0 {
+		err := fmt.Errorf("%w: parity repair of a padded log: %w", ErrPublicationReserve, damage)
+		if fd != nil {
+			err = errors.Join(err, fd.Close())
+		}
+		return false, err
 	}
 	stage, err := s.stageDataRepair(ctx, data, uuid, entry, online)
 	if fd != nil {

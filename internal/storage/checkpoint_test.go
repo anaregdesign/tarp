@@ -279,7 +279,7 @@ func TestCheckpointSpoolsTenfoldGrowthWithinFixedPageCaches(t *testing.T) {
 			if err := checkpoint.Protect(t.Context()); err != nil {
 				t.Fatal(err)
 			}
-			if err := checkpoint.Install(); err != nil {
+			if err := checkpoint.Install(t.Context()); err != nil {
 				t.Fatal(err)
 			}
 			work, err := store.BeginClean(checkpoint.Entries())
@@ -398,7 +398,7 @@ func TestOrderedCheckpointCoalescesWritesAndRetriesFailedSegmentFlush(t *testing
 	if err = cp.Protect(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if err = cp.Install(); err != nil {
+	if err = cp.Install(ctx); err != nil {
 		t.Fatal(err)
 	}
 	recordCount, maxCalls := 0, 0

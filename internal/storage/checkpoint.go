@@ -31,7 +31,8 @@ type DataCheckpoint struct {
 	ordered        bool                  // globally ordered output, valid only after successful scan
 	certifiedBase  bool
 	ordinals       map[uint64]int
-	attempted      bool
+	privateActive  *DataSegment
+	keepFiles      bool
 }
 
 func (s *Store) NewDataCheckpoint(capture *Capture) *DataCheckpoint {
@@ -401,10 +402,19 @@ func (c *DataCheckpoint) AdoptUnchangedOrdered() bool {
 	return true
 }
 
-// Install splices the captured prefix into the current tail under the writer
-// gate. A failed publication may have selected the snapshot files on disk.
-func (c *DataCheckpoint) Install() error {
+// Install selects the checkpoint under the writer gate. A reserved layout
+// selects the whole captured cut and, if needed, its new active extent together.
+func (c *DataCheckpoint) Install(ctx context.Context) (result error) {
 	s := c.store
+	reserved := s.ReservedPublicationEnabled()
+	if reserved {
+		if !c.ordered || s.Current != c.capture.Current {
+			return reserveRefusal("ordered checkpoint requires an unchanged captured frontier")
+		}
+		if err := s.CheckReservedLayoutAdvance(s.Current.LastUserSequence); err != nil {
+			return err
+		}
+	}
 	for _, f := range c.segments {
 		if !f.ParityReady() {
 			return errors.New("storage: checkpoint replacement is not protected")
@@ -417,39 +427,96 @@ func (c *DataCheckpoint) Install() error {
 		UUID: s.Current.UUID, CheckpointCutoffSequence: c.capture.Current.LastUserSequence, PrunedThroughSequence: c.capture.Current.LastUserSequence,
 		ActiveID: s.Current.ActiveID, Entries: append([]format.CatalogEntry(nil), c.entries...),
 	}
-	catalog.Entries = append(catalog.Entries, s.catalogEntries.Slice(len(c.capture.Catalog.Entries), s.catalogEntries.Len())...)
 	candidate := s.Current
 	candidate.PublicationGeneration++
-	c.attempted = true
-	if err := s.publishCatalog(catalog, candidate); err != nil {
-		return err
+	var activeFD *os.File
+	if reserved {
+		if candidate.ActiveCommittedEndOffset != format.SegmentHeaderBytes {
+			active, err := s.reserveSegment(format.RawLogKind)
+			if err != nil {
+				return fault("compact.active.identity", publication.NotApplied, false, err)
+			}
+			activeFD, err = os.OpenFile(active.Path, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
+			if err != nil {
+				return fault("compact.active.create", publication.NotApplied, false, err)
+			}
+			c.privateActive = active
+			defer func() {
+				if activeFD != nil {
+					result = errors.Join(result, activeFD.Close())
+				}
+			}()
+			if err := active.initializeFile(activeFD, catalog.UUID, s.IO, "compact.active", appendData{}); err != nil {
+				return fault("compact.active.prepare", publication.NotApplied, false, err)
+			}
+			catalog.ActiveID, candidate.ActiveID = active.ID, active.ID
+			candidate.ActiveCommittedEndOffset = format.SegmentHeaderBytes
+		}
+		layout := reservedLayout{ctx: ctx, active: s.active}
+		if activeFD != nil {
+			layout.active = activeFD
+		}
+		entries := CatalogEntries{catalogFromSlice(catalog.Entries)}
+		catalog.Entries = nil
+		if err := s.publishCatalogBase(catalog, entries, candidate, "compact.", nil, &layout); err != nil {
+			var failure *Fault
+			if errors.As(err, &failure) {
+				c.keepFiles = failure.Outcome == publication.Unknown
+				if failure.Outcome == publication.NotApplied {
+					failure.Unsafe = false // Only unselected metadata and DATA were written.
+				}
+			}
+			return err
+		}
+	} else {
+		catalog.Entries = append(catalog.Entries, s.catalogEntries.Slice(len(c.capture.Catalog.Entries), s.catalogEntries.Len())...)
+		c.keepFiles = true
+		if err := s.publishCatalog(catalog, candidate); err != nil {
+			return err
+		}
 	}
+	c.keepFiles = true
 	for i, segment := range c.segments {
 		segment.markSealed(catalog.UUID, c.privateEntries[i])
 		s.Segments[segment.ID] = segment
 	}
+	var old *os.File
+	if c.privateActive != nil {
+		old = s.active
+		s.active, activeFD = activeFD, nil
+		s.Segments[c.privateActive.ID] = c.privateActive
+		s.Segments[c.capture.Current.ActiveID].activeDigest = nil
+	}
 	s.orderedSnapshot = c.ordered
 	// Rotations during the build can seal the captured active file as part
-	// of the surviving tail. Only catalog entries in the captured prefix retire.
+	// of the surviving tail. Retire it only if we explicitly replaced it.
 	for _, src := range c.capture.Segments {
-		if src.Entry.ID != c.capture.Current.ActiveID {
+		if src.Entry.ID != c.capture.Current.ActiveID || old != nil {
 			if _, retained := c.reused[src.Entry.ID]; !retained {
 				s.retireData(src.Segment)
 			}
 		}
 	}
+	if old != nil {
+		if err := errors.Join(old.Close(), s.IO.Check("compact.old-active.close:after")); err != nil {
+			return fault("compact.old-active.close", publication.Committed, false, err)
+		}
+	}
 	return nil
 }
 
-// Discard removes only privately owned files before publication was attempted.
-// Installation transfers cleanup to the store and its recovery protocol.
+// Discard removes only known-unpublished files. Recovery owns the
+// candidates once selection is uncertain.
 func (c *DataCheckpoint) Discard() error {
-	if c.attempted || len(c.segments) == 0 {
+	if c.keepFiles || len(c.segments) == 0 && c.privateActive == nil {
 		return nil
 	}
 	var result error
 	for _, f := range c.segments {
 		result = errors.Join(result, f.discardReplacement(c.store.IO, c.capture.Current.UUID, "compact.discard"))
+	}
+	if c.privateActive != nil {
+		result = errors.Join(result, c.privateActive.discardReplacement(c.store.IO, c.capture.Current.UUID, "compact.discard"))
 	}
 	return errors.Join(result, c.store.IO.SyncDir(c.store.Dir, "compact.discard.dirsync"))
 }
@@ -458,11 +525,14 @@ func (c *DataCheckpoint) Discard() error {
 // caller holds the writer gate. Some unlinks may already have succeeded, so
 // retry the directory sync even when every private name is gone.
 func (c *DataCheckpoint) QueueFailedDiscard() {
-	if c.attempted || len(c.segments) == 0 {
+	if c.keepFiles || len(c.segments) == 0 && c.privateActive == nil {
 		return
 	}
 	for _, f := range c.segments {
 		c.store.retireData(f)
+	}
+	if c.privateActive != nil {
+		c.store.retireData(c.privateActive)
 	}
 	c.store.retireSyncPending = true
 }
