@@ -64,6 +64,10 @@ func (b PreparedMixedBatch) checkReserved() error {
 	}
 	var size int64
 	for _, item := range b.records {
+		if db.mixedReserveLimit != 0 && len(item.key) > db.opts.RecoveryCapacity.MaxKeyBytes {
+			return operationError(applyReservedOp, "admission", fmt.Errorf("%w: encoded key uses %d bytes, limit %d",
+				ErrRecoveryCapacity, len(item.key), db.opts.RecoveryCapacity.MaxKeyBytes))
+		}
 		n := entrysize.RecordBytes(uint64(len(item.record.Key)), uint64(len(item.record.Value)))
 		if n > uint64(db.opts.TargetSegmentBytes-size) {
 			return operationError(applyReservedOp, "admission", ErrPublicationReserve)
@@ -72,6 +76,9 @@ func (b PreparedMixedBatch) checkReserved() error {
 	}
 	if err := db.store.CheckReservedBatch(len(b.records), size); err != nil {
 		return operationError(applyReservedOp, "admission", err)
+	}
+	if db.mixedReserveLimit != 0 {
+		return nil
 	}
 	for _, item := range b.records {
 		_, present, err := db.keys.Lookup(item.key)
@@ -83,6 +90,5 @@ func (b PreparedMixedBatch) checkReserved() error {
 			return operationError(applyReservedOp, "overwrite", fmt.Errorf("%w: reserved batch requires existing keys", ErrPublicationReserve))
 		}
 	}
-	db.reserveMutated = true
 	return nil
 }

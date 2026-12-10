@@ -157,10 +157,14 @@ func (db *DB) applyMixed(count int, opAt func(int) MixedOp, reserved bool) (resu
 		return err
 	}
 	opName := "Apply"
+	overwrite := reserved && db.mixedReserveLimit == 0
 	if reserved {
 		opName = "ApplyReserved"
-		if count < 1 || count > format.ReservedBatchMaxRecords {
+		if overwrite && (count < 1 || count > format.ReservedBatchMaxRecords) {
 			return operationError(applyReservedOp, "admission", fmt.Errorf("%w: requires one or two Put inputs", ErrPublicationReserve))
+		}
+		if !overwrite && (count < 1 || count > int(db.mixedReserveLimit)) {
+			return operationError(applyReservedOp, "admission", fmt.Errorf("%w: requires 1 to %d mixed inputs", ErrPublicationReserve, db.mixedReserveLimit))
 		}
 	}
 	if count == 0 {
@@ -168,7 +172,7 @@ func (db *DB) applyMixed(count int, opAt func(int) MixedOp, reserved bool) (resu
 	}
 	batch, err := db.PrepareMixed(count, func(i int) (MixedOp, error) {
 		op := opAt(i)
-		if reserved && op.Delete {
+		if overwrite && op.Delete {
 			return op, operationError(applyReservedOp, "overwrite", fmt.Errorf("%w: deletes are not reserved replacements", ErrPublicationReserve))
 		}
 		return op, CheckBatchKey(opName, i, op.Key)
@@ -193,11 +197,15 @@ func (b PreparedMixedBatch) apply(attempt *commitstats.Attempt, reserved bool) e
 	}
 
 	op := "apply"
+	mixed := reserved && db.mixedReserveLimit != 0
 	if reserved {
 		op = applyReservedOp
 		if err := b.checkReserved(); err != nil {
 			return err
 		}
+		// Mixed work can continue on success. On failure after starting index
+		// work it must reopen, so failed COW attempts cannot grow the prefix.
+		db.reserveMutated = true
 	}
 	tx := db.keys.Begin()
 	finished := false
@@ -248,6 +256,9 @@ func (b PreparedMixedBatch) apply(attempt *commitstats.Attempt, reserved bool) e
 	}
 
 	if len(surviving) == 0 {
+		if mixed {
+			db.reserveMutated = false
+		}
 		return nil
 	}
 	if err := db.checkWriteReserve(op, used); err != nil {
@@ -293,5 +304,8 @@ func (b PreparedMixedBatch) apply(attempt *commitstats.Attempt, reserved bool) e
 		}
 	}
 	db.countWriteCommit(uint64(db.store.CatalogEntries().Len() - before.sealed))
+	if mixed {
+		db.reserveMutated = false
+	}
 	return nil
 }

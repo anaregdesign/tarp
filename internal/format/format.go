@@ -24,6 +24,7 @@ const (
 	ReservedFrontierBytes   = 144
 	ReservedBatchMaxRecords = 2
 	ReservedBatchMinBytes   = ReservedBatchMaxRecords * (RecordHeaderBytes + 1)
+	MaxMixedReserveRecords  = math.MaxUint16
 	ReservedDataBlockBytes  = 4096
 	RawLogKind              = 1
 	SnapshotKind            = 2
@@ -285,9 +286,24 @@ func (r RecoveryLimits) Enabled() bool { return r != (RecoveryLimits{}) }
 type PublicationReserve struct {
 	DataEnd               int64
 	BatchBytes, Remaining uint32
+	BatchRecords          uint32 // Zero in the overwrite-only variant.
 }
 
 func (r PublicationReserve) Enabled() bool { return r != (PublicationReserve{}) }
+
+func (r PublicationReserve) RecordLimit() uint32 {
+	if r.BatchRecords == 0 {
+		return ReservedBatchMaxRecords
+	}
+	return r.BatchRecords
+}
+
+func (r PublicationReserve) ValidBatchLimits() bool {
+	if r.BatchRecords == 0 {
+		return r.BatchBytes >= ReservedBatchMinBytes
+	}
+	return r.BatchRecords <= MaxMixedReserveRecords && r.BatchBytes >= RecordHeaderBytes+1
+}
 
 func (f Frontier) EncodedBytes() int {
 	if f.Reserve.Enabled() {
@@ -310,10 +326,15 @@ func EncodeFrontier(f Frontier) []byte {
 	order.PutUint64(b[104:], f.Recovery.MaxUserSequence)
 	order.PutUint64(b[112:], f.Recovery.MaxKeyBytes)
 	if f.Reserve.Enabled() {
-		order.PutUint16(b[8:], 1)
+		version := uint16(1)
+		if f.Reserve.BatchRecords != 0 {
+			version = 2
+		}
+		order.PutUint16(b[8:], version)
 		order.PutUint64(b[120:], uint64(f.Reserve.DataEnd))
 		order.PutUint32(b[128:], f.Reserve.BatchBytes)
 		order.PutUint32(b[132:], f.Reserve.Remaining)
+		order.PutUint32(b[136:], f.Reserve.BatchRecords)
 	}
 	end := len(b) - 4
 	order.PutUint32(b[end:], crc32.Checksum(b[:end], table))
@@ -340,12 +361,20 @@ func DecodeFrontier(b []byte) (Frontier, error) {
 	if len(b) != FrontierBytes && len(b) != ReservedFrontierBytes {
 		return f, bad("frontier length")
 	}
-	wantVersion, reserved := uint16(0), 120
+	version, reserved := order.Uint16(b[8:]), 120
 	if len(b) == ReservedFrontierBytes {
-		wantVersion, reserved = 1, 136
+		if version != 1 && version != 2 {
+			return f, bad("frontier version")
+		}
+		reserved = 136
+		if version == 2 {
+			reserved = 140
+		}
+	} else if version != 0 {
+		return f, bad("frontier version")
 	}
 	checksum := len(b) - 4
-	if order.Uint16(b[8:]) != wantVersion || int(order.Uint16(b[10:])) != len(b) || !zero(b[12:16]) ||
+	if int(order.Uint16(b[10:])) != len(b) || !zero(b[12:16]) ||
 		!zero(b[reserved:checksum]) || crc32.Checksum(b[:checksum], table) != order.Uint32(b[checksum:]) {
 		return f, bad("frontier checksum or fields")
 	}
@@ -363,12 +392,13 @@ func DecodeFrontier(b []byte) (Frontier, error) {
 		r.MaxKeyBytes == 0 || r.MaxKeyBytes > math.MaxInt64-RecordHeaderBytes) {
 		return Frontier{}, bad("frontier recovery limits")
 	}
-	if wantVersion == 1 {
+	if version != 0 {
 		r := PublicationReserve{
 			DataEnd: int64(order.Uint64(b[120:])), BatchBytes: order.Uint32(b[128:]), Remaining: order.Uint32(b[132:]),
+			BatchRecords: order.Uint32(b[136:]),
 		}
 		if !f.Recovery.Enabled() || r.DataEnd < f.ActiveCommittedEndOffset ||
-			r.DataEnd%ReservedDataBlockBytes != 0 || r.BatchBytes < ReservedBatchMinBytes {
+			r.DataEnd%ReservedDataBlockBytes != 0 || !r.ValidBatchLimits() || version == 2 && r.BatchRecords == 0 {
 			return Frontier{}, bad("frontier publication reserve")
 		}
 		f.Reserve = r

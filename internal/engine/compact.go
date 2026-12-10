@@ -116,6 +116,9 @@ func (db *DB) checkpointAttempt(ctx context.Context, mode checkpointMode) (resul
 	}
 	ordered := mode == keyOrder || mode == keyRecovery
 	reserved := ordered && db.store.ReservedPublicationEnabled()
+	if reserved && db.mixedReserveLimit != 0 {
+		db.reserveMutated = true
+	}
 	hasDamage := db.store.HasUnavailableSource()
 	if (mode == sourceOrder || mode == keyOrder && db.store.HasOrderedBase()) &&
 		db.store.Current.LastUserSequence == db.store.Catalog.CheckpointCutoffSequence && !hasDamage {

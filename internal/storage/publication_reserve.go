@@ -24,8 +24,9 @@ var ErrPublicationReserve = errors.New("tarp: insufficient or unsupported public
 
 // PublicationReserve plans a finite allowance in one initialized active log.
 type PublicationReserve struct {
-	Batches         uint32 // Number of one- or two-record reserved batches.
+	Batches         uint32 // Number of reserved batches.
 	BatchBytes      uint32 // Maximum combined encoded DATA bytes per reserved batch.
+	BatchRecords    uint32 // Positive opts into mixed batches; zero permits only up to two existing-key Puts.
 	ForegroundBytes int64  // Additional DATA bytes for ordinary appends.
 }
 
@@ -54,7 +55,7 @@ func checkReserveHeadroom(f format.Frontier) error {
 func checkReserveCounters(f format.Frontier) error {
 	r := f.Reserve
 	if f.LastUserSequence > f.Recovery.MaxUserSequence ||
-		uint64(r.Remaining)*format.ReservedBatchMaxRecords > f.Recovery.MaxUserSequence-f.LastUserSequence {
+		uint64(r.Remaining)*uint64(r.RecordLimit()) > f.Recovery.MaxUserSequence-f.LastUserSequence {
 		return reserveRefusal("would consume reserved user sequences")
 	}
 	if uint64(r.Remaining) > math.MaxUint64-f.PublicationGeneration {
@@ -164,7 +165,7 @@ func (s *Store) planReservedAppend(size int64, last uint64, reserved bool) (form
 		if !c.Reserve.Enabled() || c.Reserve.Remaining == 0 {
 			return format.Frontier{}, false, reserveRefusal("no reserved publications remain")
 		}
-		if size > int64(c.Reserve.BatchBytes) || last-c.LastUserSequence > format.ReservedBatchMaxRecords {
+		if size > int64(c.Reserve.BatchBytes) || last-c.LastUserSequence > uint64(c.Reserve.RecordLimit()) {
 			return format.Frontier{}, false, reserveRefusal("batch exceeds the provisioned byte or record limit")
 		}
 		c.Reserve.Remaining--
@@ -201,12 +202,29 @@ func (s *Store) CheckReservedBatch(count int, size int64) error {
 	return err
 }
 
+func reservedScratchBytes(f format.Frontier) (int64, error) {
+	r := f.Reserve
+	if r.BatchRecords == 0 {
+		return btree.ReservedOverwriteScratchBytes, nil
+	}
+	bytes, ok := btree.ReservedMixedScratchBytes(int64(f.Recovery.MaxUserSequence), int64(f.Recovery.MaxKeyBytes),
+		uint64(r.BatchRecords)*uint64(r.Remaining))
+	if !ok {
+		return 0, reserveRefusal("mixed B+tree workspace or depth bound is not representable")
+	}
+	return bytes, nil
+}
+
 func (s *Store) verifyPublicationReserve(ctx context.Context) error {
 	f := s.Current
 	if f.Reserve.DataEnd > s.Config.TargetSegmentBytes {
 		return reserveRefusal("segment target is smaller than the provisioned active DATA")
 	}
 	if err := checkReserveHeadroom(f); err != nil {
+		return err
+	}
+	scratch, err := reservedScratchBytes(f)
+	if err != nil {
 		return err
 	}
 	if err := platform.VerifyInitializedFile(ctx, s.active, f.Reserve.DataEnd); err != nil {
@@ -221,9 +239,9 @@ func (s *Store) verifyPublicationReserve(ctx context.Context) error {
 			return fmt.Errorf("%w: %s: %w", ErrPublicationReserve, name, err)
 		}
 	}
-	// Full replay has finished using just its own provision. The extra units
-	// can now support the first transaction without changing pager mappings.
-	if err := s.recoveryArena.Extend(ctx, filepath.Join(s.Dir, reservedScratchName), btree.ReservedOverwriteScratchBytes); err != nil {
+	// Full replay has finished using just its own provision. Extend it for the
+	// reserved prefix without moving any of the packed root's mappings.
+	if err := s.recoveryArena.Extend(ctx, filepath.Join(s.Dir, reservedScratchName), scratch); err != nil {
 		return fmt.Errorf("%w: %s: %w", ErrPublicationReserve, reservedScratchName, err)
 	}
 	return nil
@@ -237,9 +255,10 @@ func (s *Store) ProvisionPublicationReserve(ctx context.Context, plan Publicatio
 	if !s.ProtectedRecovery() || !c.Recovery.Enabled() || c.Reserve.Enabled() {
 		return reserveRefusal("requires an existing Full enrollment without a publication reserve")
 	}
-	tail := uint64(plan.BatchBytes) * uint64(plan.Batches)
+	r := format.PublicationReserve{BatchBytes: plan.BatchBytes, Remaining: plan.Batches, BatchRecords: plan.BatchRecords}
+	tail := heldPublicationBytes(r)
 	room := s.Config.TargetSegmentBytes - c.ActiveCommittedEndOffset
-	if plan.Batches == 0 || plan.BatchBytes < format.ReservedBatchMinBytes ||
+	if plan.Batches == 0 || !r.ValidBatchLimits() ||
 		plan.ForegroundBytes < 0 || room < plan.ForegroundBytes || tail > uint64(room-plan.ForegroundBytes) ||
 		c.PublicationGeneration == math.MaxUint64 {
 		return reserveRefusal("invalid plan or reservation cannot fit this active log")
@@ -250,11 +269,16 @@ func (s *Store) ProvisionPublicationReserve(ctx context.Context, plan Publicatio
 		return reserveRefusal("aligned DATA reservation exceeds the segment target")
 	}
 	c.PublicationGeneration++
-	c.Reserve = format.PublicationReserve{DataEnd: end + padding, BatchBytes: plan.BatchBytes, Remaining: plan.Batches}
+	r.DataEnd = end + padding
+	c.Reserve = r
 	if err := checkReserveHeadroom(c); err != nil {
 		return err
 	}
-	if err := s.provisionPublicationFiles(ctx, c); err != nil {
+	scratch, err := reservedScratchBytes(c)
+	if err != nil {
+		return err
+	}
+	if err := s.provisionPublicationFiles(ctx, c, scratch); err != nil {
 		return fault("reserve.provision", publication.NotApplied, false, fmt.Errorf("%w: %w", ErrPublicationReserve, err))
 	}
 	if err := ctx.Err(); err != nil {
@@ -263,7 +287,7 @@ func (s *Store) ProvisionPublicationReserve(ctx context.Context, plan Publicatio
 	return s.publishFor(c, "reserve.provision.")
 }
 
-func (s *Store) provisionPublicationFiles(ctx context.Context, c format.Frontier) error {
+func (s *Store) provisionPublicationFiles(ctx context.Context, c format.Frontier, scratch int64) error {
 	if err := platform.VerifyInitializedFile(ctx, s.active, c.ActiveCommittedEndOffset); err != nil {
 		return fmt.Errorf("active DATA: %w", err)
 	}
@@ -274,7 +298,7 @@ func (s *Store) provisionPublicationFiles(ctx context.Context, c format.Frontier
 	if err != nil {
 		return err
 	}
-	if err := errors.Join(s.fillReservedExtent(ctx, file, 0, btree.ReservedOverwriteScratchBytes, "reserve.provision.work"), file.Close()); err != nil {
+	if err := errors.Join(s.fillReservedExtent(ctx, file, 0, scratch, "reserve.provision.work"), file.Close()); err != nil {
 		return err
 	}
 	file, err = os.OpenFile(filepath.Join(s.Dir, reservedSelectorName), os.O_RDWR|os.O_CREATE|os.O_EXCL, 0600)

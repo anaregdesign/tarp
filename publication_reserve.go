@@ -8,10 +8,11 @@ import (
 )
 
 // PublicationReserve sizes a finite allowance in one active DATA segment.
-// Each batch reserves BatchBytes of encoded DATA, two user sequences, and
-// one publication generation. ForegroundBytes requests additional ordinary
-// append space in the initial active segment only. See the durability contract
-// for sizing and limitations.
+// Each batch reserves BatchBytes of encoded DATA and one publication generation.
+// BatchRecords=0 reserves two user sequences and permits only existing-key
+// replacements. A positive BatchRecords reserves that many user sequences
+// per batch and opts into mixed Put/Delete publication. ForegroundBytes is
+// additional ordinary append space in the initial active segment only.
 type PublicationReserve = storage.PublicationReserve
 
 // ProvisionPublicationReserve enrolls a closed, initialized database already
@@ -21,10 +22,15 @@ func ProvisionPublicationReserve(ctx context.Context, dir string, opts Options, 
 	return engine.ProvisionPublicationReserve(ctx, dir, engine.Options(opts), reserve)
 }
 
-// ApplyReserved atomically replaces one or two existing encoded keys, using
-// one batch from the durable reserve. The input must contain only Put
-// operations. Use a fresh Open before ordinary mutation attempts. Neither
-// inserts, Deletes, nor work exceeding the provision can use this path.
+// ApplyReserved atomically publishes a batch from the durable reserve on a
+// fresh Open, before ordinary mutation attempts. Overwrite-only enrollment
+// permits one admitted attempt with one or two existing-key Put inputs.
+//
+// Mixed enrollment permits consecutive calls. BatchRecords limits inputs;
+// BatchBytes counts encoded records after duplicate keys are folded but before
+// absent Deletes are elided. A nonempty selection consumes one batch; an
+// all-absent Delete batch consumes none. An error after index work starts
+// requires a fresh Full Open before further reserved work.
 func (db *DB) ApplyReserved(batch *WriteBatch) error {
 	return (*engine.DB)(db).ApplyReservedMixed(batch.Len(), batch.mixedOp)
 }

@@ -358,6 +358,45 @@ func TestDecodeFrontierReservedPublication(t *testing.T) {
 	}
 }
 
+func TestDecodeFrontierMixedPublication(t *testing.T) {
+	f := Frontier{PublicationGeneration: 5, ManifestID: 2, ActiveID: 1,
+		ActiveCommittedEndOffset: 512, LastUserSequence: 7,
+		Recovery: RecoveryLimits{MaxUserSequence: 80, MaxKeyBytes: 320},
+		Reserve:  PublicationReserve{DataEnd: 16384, BatchBytes: 4096, Remaining: 1}}
+	b := EncodeFrontier(f)
+	order.PutUint16(b[8:], 2)
+	order.PutUint32(b[136:], 39)
+	order.PutUint32(b[140:], crc32.Checksum(b[:140], table))
+	got, err := DecodeFrontier(b)
+	if err != nil || !bytes.Equal(EncodeFrontier(got), b) {
+		t.Fatalf("mixed frontier round trip: %+v, %v", got, err)
+	}
+	f = got
+	f.Reserve.Remaining = 0
+	if got, err := DecodeFrontier(EncodeFrontier(f)); got != f || err != nil {
+		t.Fatalf("exhausted mixed enrollment disappeared: %+v, %v", got, err)
+	}
+	for _, test := range []struct {
+		name string
+		edit func([]byte)
+	}{
+		{"unset mixed limit", func(b []byte) { order.PutUint32(b[136:], 0) }},
+		{"unrepresentable input count", func(b []byte) { order.PutUint32(b[136:], 65536) }},
+		{"no room for a record", func(b []byte) { order.PutUint32(b[128:], RecordHeaderBytes) }},
+		{"mixed fields in overwrite-only selector", func(b []byte) { order.PutUint16(b[8:], 1) }},
+		{"unknown version", func(b []byte) { order.PutUint16(b[8:], 3) }},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			b := EncodeFrontier(f)
+			test.edit(b)
+			order.PutUint32(b[140:], crc32.Checksum(b[:140], table))
+			if _, err := DecodeFrontier(b); !errors.Is(err, ErrCorrupt) {
+				t.Fatalf("accepted malformed mixed frontier: %v", err)
+			}
+		})
+	}
+}
+
 func FuzzDecoders(f *testing.F) {
 	data, sealed, _ := parityFixture(100)
 	parity := parityFor(f, data, sealed)
@@ -382,6 +421,9 @@ func FuzzDecoders(f *testing.F) {
 		EncodeFrontier(Frontier{PublicationGeneration: 1, ManifestID: 2, ActiveID: 1, ActiveCommittedEndOffset: SegmentHeaderBytes,
 			Recovery: RecoveryLimits{MaxUserSequence: 2, MaxKeyBytes: 64},
 			Reserve:  PublicationReserve{DataEnd: 4096, BatchBytes: 512, Remaining: 1}}),
+		EncodeFrontier(Frontier{PublicationGeneration: 1, ManifestID: 2, ActiveID: 1, ActiveCommittedEndOffset: SegmentHeaderBytes,
+			Recovery: RecoveryLimits{MaxUserSequence: 80, MaxKeyBytes: 320},
+			Reserve:  PublicationReserve{DataEnd: 4096, BatchBytes: 512, BatchRecords: 39, Remaining: 2}}),
 		EncodeBackup(Backup{}),
 	} {
 		f.Add(b)

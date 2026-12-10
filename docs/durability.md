@@ -264,7 +264,7 @@ enroll the restored database separately if desired. Unenrolled stores and
 portable backups keep their ordinary format. Do not open an enrolled
 directory with an older binary that does not implement this profile.
 
-### Capacity-protected replacement batches on ext4
+### Capacity-protected publication batches on ext4
 
 `ProvisionPublicationReserve` adds a finite write allowance to an existing,
 closed database already enrolled in capacity-protected Full recovery. It
@@ -272,38 +272,63 @@ requires ordinary free space and the same ext4 profile, on a kernel that
 supports `RENAME_EXCHANGE`. Provisioning does not change selected DATA or
 advance the user sequence. It initializes and syncs an active DATA tail, a
 second private selector inode (`.tarp-reserved-current`) and a separate
-1,245,184-byte B+tree scratch file (`.tarp-reserved-work`) before selecting
-the enrollment. If interrupted before selection, the next validated Full
+B+tree scratch file (`.tarp-reserved-work`) before selecting the enrollment.
+If interrupted before selection, the next validated Full
 Open trims the unselected tail and retires the unpublished reserve files.
 After an uncertain provision, reopen to establish whether it was selected
 before attempting to provision again.
 
-Supply positive `Batches`, `BatchBytes` of at least 98 (the minimum encoded
-size of two records), and nonnegative `ForegroundBytes`. Provisioning keeps
-`BatchBytes * Batches` bytes for replacements, two user sequences and one
-publication generation per remaining batch. The active physical length is
+Supply positive `Batches` and nonnegative `ForegroundBytes`. Provisioning keeps
+`BatchBytes * Batches` bytes and one publication generation per batch. The
+active physical length is
 the committed end plus those reserved bytes plus `ForegroundBytes`, rounded
 up to a 4 KiB block. It must fit in `TargetSegmentBytes`; provisioning itself
-spends one generation. Choose `BatchBytes` for both encoded records together:
+spends one generation. Size `BatchBytes` for the entire batch:
 48 header bytes plus key and value bytes for each. All ordinary record,
 key, and value limits still apply. Every Open checks the committed headroom,
 fixed active extent, writable initialized selectors and scratch under
 directory ownership. Missing, invalid, or underfit provisions fail closed;
 the unselected selector is never used as a recovery source.
 
-Call `ApplyReserved` on a fresh handle before ordinary mutation attempts.
-It accepts one or two `Put` inputs for existing keys; repeated inputs for
-the same key are folded as in `Apply`. Insertion and deletion are excluded.
-Read operations and pinned snapshots do not spend the allowance. Only the
-first admitted reserved attempt per Open is supported; close and reopen
-before the next, even if the attempt did not consume a durable batch.
-`ReservedBatchesRemaining` reports the selected count on a healthy handle;
-zero still means enrolled. Refusals do not fall back to ordinary writes.
-
 Full replay uses only `.tarp-recovery`, without relying on INDEX, and retains
-the initialized active tail. A fresh pager can replace both key addresses
-without splitting or copying overflow keys (at most two copy-on-write paths
-of up to 64 pages each); the extra scratch is available only after replay.
+the initialized active tail. The separate publication workspace becomes
+available only after replay. There are two enrollment variants:
+
+- **Existing-key replacements (`BatchRecords: 0`).** `BatchBytes` must be at
+  least 98. Provisioning holds two user sequences per batch and 1,245,184
+  bytes of B+tree scratch for two copy-on-write paths without splits or
+  overflow-key copies. `ApplyReserved` accepts one or two existing-key `Put`
+  inputs. Only the first admitted reserved attempt per Open is supported;
+  close and reopen before the next, even if no batch was selected.
+- **Mixed batches (`BatchRecords: 1` through `65535`).** `BatchBytes` must
+  be at least 49. Each remaining batch holds `BatchRecords` user sequences
+  within `RecoveryCapacity.MaxUserSequence`. `ApplyReserved` accepts insert,
+  overwrite and Delete, with the last operation per encoded key winning as
+  in ordinary `Apply`. `BatchRecords` counts all inputs. The reserve byte
+  limit charges the coalesced records before eliding absent Deletes. An
+  all-absent Delete batch within the envelope selects nothing. Nonempty
+  selections each spend one batch, even when they use less than the limits.
+  Several batches can select consecutively on one fresh Full handle.
+
+For mixed enrollment, Tarp provisions scratch for the entire finite prefix
+(`Batches * BatchRecords` edits). The bound starts with a packed tree sized
+by the Full limits and accounts for possible growth in height, splits,
+merges, overflow keys, allocator logs, and pages retained across pinned
+roots. The provision scales with the declared limits, not just actual
+payload bytes or the number of currently live keys. Plans whose worst case
+cannot be proved within the pager's depth or size limits are refused before
+provisioning. Each Full Open independently verifies enough initialized
+scratch for the selected count. The calculation takes no credit for closing
+a pin, so reads and pinned snapshots do not consume the allowance.
+
+Use `ApplyReserved` before any ordinary mutation reaches the writer gate.
+An admitted mixed attempt that errors after index work begins also ends the
+reserved prefix for that handle. Reopen in Full to reconstruct the pager and
+resume from the selected allowance, not to increase it. Earlier rejected
+inputs do not consume a batch. `ReservedBatchesRemaining` reports the
+selected count on a healthy handle; zero still means enrolled. Refusals do
+not fall back to ordinary writes.
+
 The writer syncs DATA and the unselected selector, atomically exchanges the
 selector names, then syncs the directory. One `CURRENT` therefore selects
 both the committed DATA cut and the reduced count. The exchange updates
@@ -319,7 +344,7 @@ preselection I/O failures can require reopen. A failed exchange or uncertain
 directory sync reports `Unknown` and fences the handle; close and reopen to
 see which cut and count were selected, not to assume the attempt rolled back.
 Failures after confirmed durable publication report `Committed` for the
-replacement. Open syncs the directory before reusing the spare.
+batch. Open syncs the directory before reusing the spare.
 
 Ordinary single and batch appends, including typed writes, use the same
 selector pair without spending a batch. If the append fits the initialized
@@ -352,8 +377,10 @@ readable through existing snapshot pins. A preselection space or quota
 failure creating a private layout leaves the old cut and reserve selected.
 An uncertain selection fences the handle and keeps the candidate files for
 Full recovery. After an ordinary mutation attempt or a published checkpoint,
-reopen before `ApplyReserved`. These operations neither renew the finite
-allowance nor guarantee ordinary writes or maintenance under disk pressure.
+reopen before `ApplyReserved`. Mixed enrollment also ends the reserved prefix
+on entering an ordered checkpoint under the writer gate. These operations
+neither renew the finite allowance nor guarantee ordinary writes or
+maintenance under disk pressure.
 
 Source-order `Compact`, explicit INDEX checkpoint/refresh, and explicit
 parity publication remain unsupported on a reserved store,
@@ -361,7 +388,8 @@ including after exhaustion. Backup needs ordinary destination space and
 copies only selected DATA prefixes, clearing both enrollments. There is no
 in-place renewal or unenrollment. To resize the allowance or renew it, back
 up and restore to another directory and provision again with ordinary
-space. v0.20.0 does not read the reserved frontier variant.
+space. A binary that supports only the overwrite-only variant rejects the
+mixed variant. v0.20.0 does not read either reserved frontier variant.
 
 A successful new `Open` includes durable directory/lock/catalog initialization.
 The owner syncs the immediate parent even if another caller created the empty

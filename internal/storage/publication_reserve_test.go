@@ -165,6 +165,38 @@ func TestReservedLayoutPlansOnlyInitializedHeadroom(t *testing.T) {
 	expectReserveRefusal(t, err)
 }
 
+func TestReservedMixedGuardsEverySlotAcrossAppendAndLayout(t *testing.T) {
+	before := format.Frontier{ActiveID: 1, PublicationGeneration: math.MaxUint64 - 4,
+		LastUserSequence: 7, ActiveCommittedEndOffset: 2048,
+		Recovery: format.RecoveryLimits{MaxUserSequence: 33, MaxKeyBytes: 320},
+		Reserve:  format.PublicationReserve{DataEnd: 4096, BatchBytes: 400, BatchRecords: 8, Remaining: 3}}
+	s := &Store{Current: before, Config: Config{TargetSegmentBytes: 4096}}
+	// Two ordinary sequences fit; the third would take one explicitly held
+	// for a mixed batch. Both direct append and staged/layout admission refuse.
+	_, _, err := s.planReservedAppend(400, 10, false)
+	expectReserveRefusal(t, err)
+	expectReserveRefusal(t, s.CheckReservedLayoutAdvance(10))
+	_, _, err = s.planReservedAppend(400, 16, true)
+	expectReserveRefusal(t, err)
+	_, _, err = s.planReservedAppend(401, 15, true)
+	expectReserveRefusal(t, err)
+	first, rotate, err := s.planReservedAppend(400, 15, true)
+	if err != nil || rotate || first.Reserve.Remaining != 2 || first.Reserve.BatchRecords != 8 {
+		t.Fatalf("eight-record append did not preserve the remaining hold: %+v, rotate=%t, %v", first, rotate, err)
+	}
+	s.Current = first
+	ordinary, rotate, err := s.planReservedAppend(400, 17, false)
+	if err != nil || rotate || ordinary.Reserve != first.Reserve {
+		t.Fatalf("unheld ordinary capacity cannot be used: %+v, rotate=%t, %v", ordinary, rotate, err)
+	}
+	s.Current = ordinary
+	expectReserveRefusal(t, s.CheckReservedLayoutAdvance(17)) // Only the two held generations remain.
+	second, rotate, err := s.planReservedAppend(400, 25, true)
+	if err != nil || rotate || second.Reserve.Remaining != 1 || second.Reserve.BatchRecords != 8 {
+		t.Fatalf("ordinary append lost the second allowance: %+v, rotate=%t, %v", second, rotate, err)
+	}
+}
+
 func expectReserveRefusal(t *testing.T, err error) {
 	t.Helper()
 	var fault *Fault

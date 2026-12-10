@@ -22,6 +22,13 @@ const (
 
 func reservedWriteFixture(t *testing.T) (string, Options) {
 	t.Helper()
+	return reservedWriteFixtureWithPlan(t, storage.PublicationReserve{
+		Batches: reservedWriteSlots, BatchBytes: reservedWriteBytes,
+	})
+}
+
+func reservedWriteFixtureWithPlan(t *testing.T, plan storage.PublicationReserve) (string, Options) {
+	t.Helper()
 	dir := t.TempDir()
 	opts := Options{
 		BTreeMemoryBudgetBytes: 1 << 20, ValueCacheBudgetBytes: 1 << 20,
@@ -67,9 +74,7 @@ func reservedWriteFixture(t *testing.T) (string, Options) {
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if err := ProvisionPublicationReserve(t.Context(), dir, opts, storage.PublicationReserve{
-		Batches: reservedWriteSlots, BatchBytes: reservedWriteBytes,
-	}); err != nil {
+	if err := ProvisionPublicationReserve(t.Context(), dir, opts, plan); err != nil {
 		t.Fatal(err)
 	}
 	return dir, opts
@@ -239,6 +244,273 @@ func TestReservedOrdinaryRollPublicationOutcomes(t *testing.T) {
 				t.Fatalf("Full selected wrong cut after roll: %+v", f)
 			}
 			checkStatsAgainstReplay(t, db)
+		})
+	}
+}
+
+func TestReservedOverwriteOnlyStillRequiresFreshOpenAndExistingKeys(t *testing.T) {
+	dir, opts := reservedWriteFixture(t)
+	db := openReservedWriteFixture(t, dir, opts, nil)
+	apply := func(key string, remove bool) error {
+		return db.ApplyReservedMixed(1, func(int) MixedOp {
+			return MixedOp{Key: []byte(key), Value: []byte("replacement"), Delete: remove}
+		})
+	}
+	before := db.store.Current
+	expectReservedWriteOutcome(t, apply("insert", false), ErrPublicationReserve, NotApplied)
+	expectReservedWriteOutcome(t, apply("remove", true), ErrPublicationReserve, NotApplied)
+	if db.store.Current != before {
+		t.Fatal("overwrite-only refusal changed selection")
+	}
+	if err := apply("replace", false); err != nil {
+		t.Fatal(err)
+	}
+	selected := db.store.Current
+	expectReservedWriteOutcome(t, apply("remove", false), ErrPublicationReserve, NotApplied)
+	if db.store.Current != selected || selected.Reserve.Remaining != before.Reserve.Remaining-1 ||
+		selected.Reserve.BatchRecords != 0 {
+		t.Fatalf("overwrite-only contract changed: %+v -> %+v", before, selected)
+	}
+}
+
+func TestReservedMixedPrefixPreservesPinsAndConsumesOnlySelections(t *testing.T) {
+	dir, opts := reservedWriteFixtureWithPlan(t, storage.PublicationReserve{Batches: 4, BatchBytes: 512, BatchRecords: 6})
+	db := openReservedWriteFixture(t, dir, opts, nil)
+	apply := func(ops ...MixedOp) error {
+		return db.ApplyReservedMixed(len(ops), func(i int) MixedOp { return ops[i] })
+	}
+	put := func(key, value string) MixedOp { return MixedOp{Key: []byte(key), Value: []byte(value)} }
+	del := func(key string) MixedOp { return MixedOp{Key: []byte(key), Delete: true} }
+	wantCut := func(old format.Frontier, slots uint32, records int) {
+		t.Helper()
+		f := db.store.Current
+		if f.Reserve.Remaining != slots || f.Reserve.BatchRecords != 6 ||
+			f.ActiveID != old.ActiveID || f.LastUserSequence != old.LastUserSequence+uint64(records) ||
+			f.PublicationGeneration != old.PublicationGeneration+1 {
+			t.Fatalf("unexpected mixed selection: %+v -> %+v", old, f)
+		}
+	}
+	before := db.store.Current
+	tooMany := slices.Repeat([]MixedOp{put("replace", "duplicate")}, 7)
+	expectReservedWriteOutcome(t, apply(tooMany...), ErrPublicationReserve, NotApplied)
+	expectReservedWriteOutcome(t, apply(put("replace", string(make([]byte, 512)))), ErrPublicationReserve, NotApplied)
+	expectReservedWriteOutcome(t, apply(put(string(make([]byte, 65)), "wide key")), ErrRecoveryCapacity, NotApplied)
+	if err := apply(del("absent")); err != nil || db.store.Current != before {
+		t.Fatalf("bound refusal or absent Delete changed selection: %v", err)
+	}
+	firstPin, err := db.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer firstPin.Close()
+	if err := apply(put("insert", "discarded"), del("remove"), put("replace", "first"), del("absent"), put("insert", "new")); err != nil {
+		t.Fatal(err)
+	}
+	wantCut(before, 3, 3)
+	first := db.store.Current
+	secondPin, err := db.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer secondPin.Close()
+	if err := apply(put("replace", "second"), del("insert"), put("next", "live")); err != nil {
+		t.Fatal(err)
+	}
+	wantCut(first, 2, 3)
+	wantValue(t, db, "replace", "second")
+	for _, want := range []struct {
+		pin        *Snapshot
+		key, value string
+	}{
+		{firstPin, "remove", "kept by pin"},
+		{firstPin, "replace", "original"},
+		{secondPin, "replace", "first"},
+		{secondPin, "insert", "new"},
+	} {
+		if got, err := want.pin.Get([]byte(want.key)); err != nil || string(got) != want.value {
+			t.Fatalf("pinned %q: %q, %v", want.key, got, err)
+		}
+	}
+	if err := errors.Join(firstPin.Close(), secondPin.Close()); err != nil {
+		t.Fatal(err)
+	}
+	second := db.store.Current
+	if err := db.Delete([]byte("absent")); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("ordinary Delete did not attempt mutation: %v", err)
+	}
+	expectReservedWriteOutcome(t, apply(put("replace", "too late")), ErrPublicationReserve, NotApplied)
+	if db.store.Current != second {
+		t.Fatal("excluded attempt changed selection")
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db = openReservedWriteFixture(t, dir, opts, nil)
+	if err := apply(put("replace", "third"), put("next", "still live")); err != nil {
+		t.Fatal(err)
+	}
+	wantCut(second, 1, 2)
+	third := db.store.Current
+	if err := apply(del("next")); err != nil {
+		t.Fatal(err)
+	}
+	wantCut(third, 0, 1)
+	exhausted := db.store.Current
+	expectReservedWriteOutcome(t, apply(put("replace", "exhausted")), ErrPublicationReserve, NotApplied)
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db = openReservedWriteFixture(t, dir, opts, nil)
+	if db.store.Current != exhausted {
+		t.Fatal("exhaustion changed on Full replay")
+	}
+	expectReservedWriteOutcome(t, apply(put("replace", "exhausted")), ErrPublicationReserve, NotApplied)
+	wantValue(t, db, "replace", "third")
+	for _, key := range []string{"remove", "insert", "next"} {
+		if _, err := db.Get([]byte(key)); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("resurrected %q after Full: %v", key, err)
+		}
+	}
+}
+
+func TestReservedMixedKeepsAllowanceAcrossOrdinaryLayouts(t *testing.T) {
+	dir, opts := reservedWriteFixtureWithPlan(t, storage.PublicationReserve{Batches: 2, BatchBytes: 512, BatchRecords: 6})
+	db := openReservedWriteFixture(t, dir, opts, nil)
+	apply := func() error {
+		return db.ApplyReservedMixed(1, func(int) MixedOp {
+			return MixedOp{Key: []byte("replace"), Value: []byte("selected")}
+		})
+	}
+	if err := apply(); err != nil {
+		t.Fatal(err)
+	}
+	hold := db.store.Current.Reserve
+	if err := db.ApplyStagedWithLeases(t.Context(), func(yield func(MixedOp, error) bool) {
+		yield(MixedOp{Key: []byte("staged"), Value: bytes.Repeat([]byte("x"), 5000)}, nil)
+	}, StagedApplyLeases{}); err != nil {
+		t.Fatal(err)
+	}
+	expectReservedWriteOutcome(t, apply(), ErrPublicationReserve, NotApplied)
+	if _, err := db.CompactByKey(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	mustPut(t, db, "ordinary", string(bytes.Repeat([]byte("y"), 5000)))
+	latest := db.store.Current
+	if latest.Reserve.BatchRecords != hold.BatchRecords || latest.Reserve.BatchBytes != hold.BatchBytes || latest.Reserve.Remaining != hold.Remaining {
+		t.Fatalf("ordinary layout changed mixed limits or count: %+v -> %+v", hold, latest.Reserve)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db = openReservedWriteFixture(t, dir, opts, nil)
+	wantValue(t, db, "staged", string(bytes.Repeat([]byte("x"), 5000)))
+	wantValue(t, db, "ordinary", string(bytes.Repeat([]byte("y"), 5000)))
+	if err := apply(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestReservedMixedRefusesUnderfitWorkspace(t *testing.T) {
+	dir, opts := reservedWriteFixtureWithPlan(t, storage.PublicationReserve{Batches: 3, BatchBytes: 512, BatchRecords: 6})
+	name := filepath.Join(dir, ".tarp-reserved-work")
+	stat, err := os.Stat(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// v1's small scratch allowance cannot stand in for v2's workspace.
+	if err := os.Truncate(name, platform.RecoveryArenaUnit); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.ReadFile(filepath.Join(dir, "CURRENT"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if db, openErr := OpenWithIO(dir, opts, nil); openErr == nil {
+		db.Close()
+		t.Fatal("accepted underfit mixed workspace")
+	} else {
+		err = openErr
+	}
+	expectReservedWriteOutcome(t, err, ErrPublicationReserve, NotApplied)
+	if after, err := os.ReadFile(filepath.Join(dir, "CURRENT")); err != nil || !bytes.Equal(after, before) {
+		t.Fatalf("invalid workspace changed selector of %d-byte provision: %v", stat.Size(), err)
+	}
+}
+
+func TestReservedMixedSelectionErrorsAdjudicateWithoutSpendingAnotherSlot(t *testing.T) {
+	for _, test := range []struct {
+		point   string
+		outcome Outcome
+	}{
+		{"index.prepare:before", NotApplied},
+		{"reserved.current.exchange:before", NotApplied},
+		{"reserved.current.exchange:after", Unknown},
+		{"reserved.current.dirsync:after", Committed},
+	} {
+		t.Run(test.point, func(t *testing.T) {
+			dir, opts := reservedWriteFixtureWithPlan(t, storage.PublicationReserve{Batches: 3, BatchBytes: 512, BatchRecords: 6})
+			var db *DB
+			point := ""
+			db = openReservedWriteFixture(t, dir, opts, &storage.IO{Hook: func(at string) error {
+				if at != point {
+					return nil
+				}
+				if test.outcome == Committed {
+					db.poison(syscall.EIO)
+					return nil
+				}
+				return syscall.EIO
+			}})
+			attempt := func(key, remove string) error {
+				ops := []MixedOp{{Key: []byte(key), Value: []byte("added")}, {Key: []byte(remove), Delete: true}}
+				return db.ApplyReservedMixed(len(ops), func(i int) MixedOp { return ops[i] })
+			}
+			if err := attempt("first", "replace"); err != nil {
+				t.Fatal(err)
+			}
+			before := db.store.Current
+			point = test.point
+			err := attempt("last", "remove")
+			expectReservedWriteOutcome(t, err, syscall.EIO, test.outcome)
+			if test.outcome == Unknown && !errors.Is(err, ErrCommitUncertain) {
+				t.Fatalf("uncertain exchange lost outcome category: %v", err)
+			}
+			if test.point == "index.prepare:before" {
+				point = ""
+				expectReservedWriteOutcome(t, attempt("last", "remove"), ErrPublicationReserve, NotApplied)
+			} else if _, err := db.ReservedBatchesRemaining(); !errors.Is(err, ErrUnhealthy) {
+				t.Fatalf("I/O outcome did not fence handle: %v", err)
+			}
+			if err := db.Close(); err != nil && !errors.Is(err, syscall.EIO) {
+				t.Fatal(err)
+			}
+			db = openReservedWriteFixture(t, dir, opts, nil)
+			wantValue(t, db, "first", "added")
+			got := db.store.Current
+			if test.outcome == NotApplied {
+				if got != before {
+					t.Fatalf("NotApplied changed selection: %+v -> %+v", before, got)
+				}
+				if _, err := db.Get([]byte("last")); !errors.Is(err, ErrNotFound) {
+					t.Fatalf("unpublished record survived Full: %v", err)
+				}
+				wantValue(t, db, "remove", "kept by pin")
+			} else {
+				wantValue(t, db, "last", "added")
+				if _, err := db.Get([]byte("remove")); !errors.Is(err, ErrNotFound) {
+					t.Fatalf("selected Delete lost on Full: %v", err)
+				}
+				if got.Reserve.Remaining != before.Reserve.Remaining-1 ||
+					got.LastUserSequence != before.LastUserSequence+2 || got.PublicationGeneration != before.PublicationGeneration+1 {
+					t.Fatalf("Full recovered wrong selected count or DATA: %+v -> %+v", before, got)
+				}
+			}
+			if err := attempt("resume", "remove"); err != nil {
+				t.Fatal(err)
+			}
+			if f := db.store.Current; f.Reserve.Remaining != got.Reserve.Remaining-1 {
+				t.Fatalf("resume did not use exactly one selected slot: %+v", f)
+			}
 		})
 	}
 }

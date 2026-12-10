@@ -78,8 +78,9 @@ type DB struct {
 	memoryRemap *memoryCheckpointRemap
 	// Protected by writer. Selected DATA accounting can be incomplete until
 	// relocation finishes after a checkpoint or cleaning publication.
-	layoutRemapping bool
-	reserveMutated  bool // Writer gate; the fresh pager has admitted a mutation.
+	layoutRemapping   bool
+	reserveMutated    bool   // Writer gate; no further reserved work on this handle.
+	mixedReserveLimit uint32 // Immutable input limit; zero is not mixed enrollment.
 
 	// Keep the workers last so their growth cannot shift the fields used by Get.
 	readSegments scanSegmentSets
@@ -127,6 +128,7 @@ func openDB(ctx context.Context, dir string, opts Options, existingOnly bool, fs
 		return nil, operationError("open", "recovery", err)
 	}
 	db := &DB{opts: opts, store: s, keys: keys, segments: make(map[uint64]*storage.DataSegment), cache: cache.New(opts.ValueCacheBudgetBytes), closed: make(chan struct{}), hooks: hooks}
+	db.mixedReserveLimit = s.Current.Reserve.BatchRecords
 	if opts.CommitTelemetry {
 		db.commitStats = new(commitstats.Recorder)
 	}
