@@ -7,6 +7,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"syscall"
 
 	"github.com/anaregdesign/tarp/internal/format"
 	"github.com/anaregdesign/tarp/internal/index/btree"
@@ -100,19 +101,27 @@ func (s *Store) planReservedLayout(c format.Frontier) (format.Frontier, error) {
 		return format.Frontier{}, err
 	}
 	if c.ActiveID != prior.ActiveID {
-		const block = format.ReservedDataBlockBytes
-		ceiling := s.Config.TargetSegmentBytes / block * block
-		room := ceiling - c.ActiveCommittedEndOffset
-		hold := heldPublicationBytes(c.Reserve)
-		if room < 0 || hold > uint64(room) {
-			return format.Frontier{}, reserveRefusal("last candidate DATA cannot fit the reserved tail")
+		var err error
+		c.Reserve.DataEnd, err = s.reservedLayoutDataEnd(c)
+		if err != nil {
+			return format.Frontier{}, err
 		}
-		end := c.ActiveCommittedEndOffset + int64(hold)
-		c.Reserve.DataEnd = end + (block-end%block)%block
 	} else if c.ActiveCommittedEndOffset != prior.ActiveCommittedEndOffset || c.LastUserSequence != prior.LastUserSequence {
 		return format.Frontier{}, reserveRefusal("layout publication cannot change a reused active prefix")
 	}
 	return c, checkReserveHeadroom(c)
+}
+
+func (s *Store) reservedLayoutDataEnd(c format.Frontier) (int64, error) {
+	const block = format.ReservedDataBlockBytes
+	ceiling := s.Config.TargetSegmentBytes / block * block
+	room := ceiling - c.ActiveCommittedEndOffset
+	hold := heldPublicationBytes(c.Reserve)
+	if room < 0 || hold > uint64(room) {
+		return 0, reserveRefusal("last candidate DATA cannot fit the reserved tail")
+	}
+	end := c.ActiveCommittedEndOffset + int64(hold)
+	return end + (block-end%block)%block, nil
 }
 
 type reservedLayout struct {
@@ -136,40 +145,59 @@ func (s *Store) prepareReservedLayout(ctx context.Context, c format.Frontier, ac
 		err = s.fillReservedExtent(ctx, active, c.ActiveCommittedEndOffset, c.Reserve.DataEnd, point)
 	}
 	if err != nil {
-		return format.Frontier{}, fault("reserve.layout.data", publication.NotApplied, false, fmt.Errorf("%w: %w", ErrPublicationReserve, err))
+		if !errors.Is(err, syscall.ENOSPC) && !errors.Is(err, syscall.EDQUOT) {
+			err = fmt.Errorf("%w: %w", ErrPublicationReserve, err)
+		}
+		return format.Frontier{}, fault("reserve.layout.data", publication.NotApplied, false, err)
 	}
 	return c, nil
 }
 
-func (s *Store) planReservedAppend(size int64, last uint64, reserved bool) (format.Frontier, error) {
+// planReservedAppend reports whether the append needs a new active log.
+// Only ordinary appends may transfer the reserve to that new layout.
+func (s *Store) planReservedAppend(size int64, last uint64, reserved bool) (format.Frontier, bool, error) {
 	c := s.Current
 	if last <= c.LastUserSequence {
-		return format.Frontier{}, reserveRefusal("append must advance user sequence")
+		return format.Frontier{}, false, reserveRefusal("append must advance user sequence")
 	}
 	if reserved {
 		if !c.Reserve.Enabled() || c.Reserve.Remaining == 0 {
-			return format.Frontier{}, reserveRefusal("no reserved publications remain")
+			return format.Frontier{}, false, reserveRefusal("no reserved publications remain")
 		}
 		if size > int64(c.Reserve.BatchBytes) || last-c.LastUserSequence > format.ReservedBatchMaxRecords {
-			return format.Frontier{}, reserveRefusal("batch exceeds the provisioned byte or record limit")
+			return format.Frontier{}, false, reserveRefusal("batch exceeds the provisioned byte or record limit")
 		}
 		c.Reserve.Remaining--
 	}
-	if size <= 0 || size > c.Reserve.DataEnd-c.ActiveCommittedEndOffset {
-		return format.Frontier{}, reserveRefusal("append does not fit the provisioned active DATA")
+	if size <= 0 {
+		return format.Frontier{}, false, reserveRefusal("append requires positive encoded DATA bytes")
 	}
 	if c.PublicationGeneration == math.MaxUint64 {
-		return format.Frontier{}, reserveRefusal("publication generation exhausted")
+		return format.Frontier{}, false, reserveRefusal("publication generation exhausted")
 	}
-	c.ActiveCommittedEndOffset += size
 	c.LastUserSequence = last
 	c.PublicationGeneration++
-	return c, checkReserveHeadroom(c)
+	if err := checkReserveCounters(c); err != nil {
+		return format.Frontier{}, false, err
+	}
+	room := c.Reserve.DataEnd - c.ActiveCommittedEndOffset
+	if size <= room && heldPublicationBytes(c.Reserve) <= uint64(room-size) {
+		c.ActiveCommittedEndOffset += size
+		return c, false, nil
+	}
+	if reserved || size > s.Config.TargetSegmentBytes-format.SegmentHeaderBytes {
+		return format.Frontier{}, false, reserveRefusal("append does not fit the provisioned active DATA")
+	}
+	c.ActiveCommittedEndOffset = format.SegmentHeaderBytes + size
+	if _, err := s.reservedLayoutDataEnd(c); err != nil {
+		return format.Frontier{}, false, err
+	}
+	return c, true, nil
 }
 
 // CheckReservedBatch admits a reserved batch under the writer gate.
 func (s *Store) CheckReservedBatch(count int, size int64) error {
-	_, err := s.planReservedAppend(size, s.Current.LastUserSequence+uint64(count), true)
+	_, _, err := s.planReservedAppend(size, s.Current.LastUserSequence+uint64(count), true)
 	return err
 }
 

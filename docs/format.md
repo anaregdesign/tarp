@@ -199,13 +199,14 @@ catalog payload with the replacement header and zero or one inserted entry.
 A rotation appends the sealed active segment. Cleaning replaces or removes
 one consecutive range. An INDEX-only publication changes the header.
 
-A `TARPMNSA` object uses the same payload framing for a staged append.
-Its splice position is the end of the preceding catalog and its removal
-count is zero. It can append up to 1,024 sealed raw log segments. The
-nonempty former active segment, when present, is first. A header-only
-former active segment is omitted. Inserted DATA IDs increase up to the
-new active ID, which identifies the last file of the staged commit.
-The cutoff, pruning boundary and INDEX descriptor are preserved.
+A `TARPMNSA` object uses the same payload framing for a staged append or
+ordinary rotation with a publication reserve. Its splice position is the
+end of the preceding catalog and its removal count is zero. It can append
+up to 1,024 sealed raw log segments. The nonempty former active segment,
+when present, is first. A header-only former active segment is omitted.
+Inserted DATA IDs increase up to the new active ID, which identifies the
+last DATA file of the append. The cutoff, pruning boundary and INDEX
+descriptor are preserved.
 
 `CURRENT` authenticates the newest object. Recovery follows the authenticated
 predecessors back to a base, then applies edits from oldest to newest before
@@ -247,12 +248,12 @@ Exactly the declared number of 72-byte catalog entries follow:
 | 40 | 32 | SHA-256 of the selected DATA prefix, including the segment header |
 
 Only a sealed raw log selected by a reserved publication frontier may have
-a larger physical length. Staged append records the former active log's
-initialized extent without truncating it. Recovery requires exactly that
-physical length, checks the digest and records through the selected length,
-and ignores the suffix. A portable backup copies only the selected prefix
-and writes zero in the physical length field. Physical entries require a
-nonzero digest. Empty cleaned intervals have a zero digest.
+a larger physical length. A log append that replaces the active records
+the former active log's initialized extent without truncating it. Recovery
+requires exactly that physical length, checks the digest and records through
+the selected length, and ignores the suffix. A portable backup copies only
+the selected prefix and writes zero in the physical length field. Physical
+entries require a nonzero digest. Empty cleaned intervals have a zero digest.
 
 The layout fingerprint is SHA-256 of these concatenated bytes, in order:
 

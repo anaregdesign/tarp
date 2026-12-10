@@ -388,9 +388,14 @@ func (db *DB) Delete(key []byte) (result error) {
 	return db.mutate(format.Delete, key, nil, attempt)
 }
 
-// lockMutation notifies automatic maintenance of queued writers and returns the
-// active file ID used to detect a rotation when releasing the writer gate.
-func (db *DB) lockMutation(attempt *commitstats.Attempt, reserved bool) uint64 {
+type writeCut struct {
+	active uint64
+	sealed int
+}
+
+// lockMutation notifies automatic maintenance of queued writers and captures
+// the selected layout under the writer gate.
+func (db *DB) lockMutation(attempt *commitstats.Attempt, reserved bool) writeCut {
 	db.cleaner.writers.Add(1)
 	hooks := db.hooks
 	if hooks != nil && hooks.WriterWait != nil {
@@ -405,12 +410,12 @@ func (db *DB) lockMutation(attempt *commitstats.Attempt, reserved bool) uint64 {
 	if hooks != nil && hooks.WriterWait != nil {
 		hooks.WriterWait(true)
 	}
-	return db.store.Current.ActiveID
+	return writeCut{active: db.store.Current.ActiveID, sealed: db.store.CatalogEntries().Len()}
 }
 
-func (db *DB) unlockMutation(previousActive uint64, invalidatedSealed bool) {
-	rotated := previousActive != db.store.Current.ActiveID
-	if rotated {
+func (db *DB) unlockMutation(before writeCut, invalidatedSealed bool) {
+	rotated := before.active != db.store.Current.ActiveID
+	if db.store.CatalogEntries().Len() > before.sealed {
 		db.cleanerSealed()
 	}
 	if db.memoryRemap != nil {
@@ -435,9 +440,9 @@ func (db *DB) mutate(kind uint8, key, value []byte, attempt *commitstats.Attempt
 	if kind == format.Delete {
 		op = "delete"
 	}
-	previousActive := db.lockMutation(attempt, false)
+	before := db.lockMutation(attempt, false)
 	invalidatedSealed := false
-	defer func() { db.unlockMutation(previousActive, invalidatedSealed) }()
+	defer func() { db.unlockMutation(before, invalidatedSealed) }()
 	defer attempt.Stop()
 	if err := db.health(); err != nil {
 		return err
@@ -486,19 +491,17 @@ func (db *DB) mutate(kind uint8, key, value []byte, attempt *commitstats.Attempt
 	tx.Commit()
 	finished = true
 	invalidatedSealed = db.applyMutation(kind, entry, loc, old)
-	db.countWriteCommit(previousActive)
+	db.countWriteCommit(uint64(db.store.CatalogEntries().Len() - before.sealed))
 	return nil
 }
 
 // countWriteCommit runs once per published single or batch write under state.
-func (db *DB) countWriteCommit(previousActive uint64) {
+func (db *DB) countWriteCommit(addedSegments uint64) {
 	db.revision++
 	db.publishedSeq = db.store.Current.LastUserSequence
 	db.stats.WriteCommits++
-	if db.store.Current.ActiveID != previousActive {
-		db.stats.SelectedSegments++
-		db.stats.SelectedDataBytes += format.SegmentHeaderBytes
-	}
+	db.stats.SelectedSegments += addedSegments
+	db.stats.SelectedDataBytes += addedSegments * format.SegmentHeaderBytes
 }
 
 type ownedMutation struct {

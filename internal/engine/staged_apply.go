@@ -313,8 +313,8 @@ func (db *DB) acquireStagedDataLease(ctx context.Context, input *stagedInput, le
 }
 
 func (db *DB) commitStagedInput(ctx context.Context, input *stagedInput, data *stagedDataLease, attempt *commitstats.Attempt) (result error) {
-	previousActive := db.lockMutation(attempt, false)
-	defer func() { db.unlockMutation(previousActive, input.committed) }()
+	before := db.lockMutation(attempt, false)
+	defer func() { db.unlockMutation(before, input.committed) }()
 	if err := errors.Join(ctx.Err(), db.health()); err != nil {
 		return operationError(stagedApplyOp, "admission", err)
 	}
@@ -511,12 +511,9 @@ func (s *stagedWriteStats) publish(db *DB, addedSegments, sealedBefore int) {
 	db.stats.LiveKeys = db.stats.LiveKeys - s.oldKeys + s.newKeys
 	db.stats.LiveRecordBytes = db.stats.LiveRecordBytes - s.oldBytes + s.newBytes
 	db.stats.TombstoneBytes += s.tombstone
-	db.stats.SelectedSegments += uint64(addedSegments)
-	db.stats.SelectedDataBytes += s.selected + uint64(addedSegments)*format.SegmentHeaderBytes
+	db.stats.SelectedDataBytes += s.selected
 	db.stats.WrittenRecords += s.records
 	db.maxSeenValueBytes = max(db.maxSeenValueBytes, s.maxValue)
 	db.cache.Clear()
-	// Segment counts are already updated for the whole group, including
-	// replacement of an empty previous active file.
-	db.countWriteCommit(db.store.Current.ActiveID)
+	db.countWriteCommit(uint64(addedSegments))
 }

@@ -322,35 +322,41 @@ Failures after confirmed durable publication report `Committed` for the
 replacement. Open syncs the directory before reusing the spare.
 
 Ordinary single and batch appends, including typed writes, use the same
-selector pair without spending a batch. They may use alignment slack and
-unused bytes or sequences from consumed batches, but cannot reduce the
-remaining allowance or rotate the active DATA. Ordinary runtime index
+selector pair without spending a batch. If the append fits the initialized
+bytes not held for remaining batches, it extends the selected prefix in
+place. Otherwise it uses ordinary space and inodes to write the entire
+append to a new active log and publish its catalog. The append and the
+remaining reserve, including alignment, must fit together within
+`TargetSegmentBytes`; an underfit append is `NotApplied`. Neither path can
+spend the held sequence or generation headroom. Ordinary runtime index
 mutations are not capacity-protected and can require reopen.
 
-`ApplyStaged` (including with leases) and `Compact` with `WithKeyOrder()` may change the
-layout with ordinary capacity, without spending a slot. A layout change
-holds both cuts until one selector exchange selects the new MANIFEST and
-active extent. A new active extent is initialized through its committed end
-plus the bytes for remaining batches, rounded up to 4 KiB. The original
-`ForegroundBytes` is not carried over. In staged apply the last candidate
-log and this tail must fit `TargetSegmentBytes`; the DATA lease includes
-the tail and alignment overhead. The old nonempty active log is sealed
-without truncating it. Its surplus physical bytes are not selected DATA
-and remain allocated until the file retires. A padded sealed log does not
+Ordinary rotation, `ApplyStaged` (including with leases), and `Compact` with
+`WithKeyOrder()` can change the layout with ordinary capacity, without
+spending a slot. One selector exchange selects both the new MANIFEST and
+its active extent. A new active extent is initialized through its committed
+end plus the bytes for remaining batches, rounded up to 4 KiB. The original
+`ForegroundBytes` is not carried over. In staged apply the last candidate log
+and this tail must fit `TargetSegmentBytes`; the DATA lease includes the
+tail and alignment overhead. Ordinary and staged appends seal the old
+nonempty active log without truncating it, or retire it if it only contains a
+header. Any surplus physical bytes in a sealed log remain allocated until the
+file retires and do not count as selected DATA. A padded sealed log does not
 support parity reconstruction.
 
 An ordered checkpoint can reuse a header-only active extent. Otherwise it copies
 the captured prefix and selects a new header-only active with the checkpoint,
 without a separate rotation. If another write changes the captured frontier
 before selection, the checkpoint refuses `NotApplied`. Old DATA stays
-readable through existing snapshot pins. An uncertain selection fences the
-handle and keeps the candidate files for Full recovery. After a staged
-mutation attempt or a published checkpoint, reopen before `ApplyReserved`.
-These operations neither renew the finite allowance nor guarantee ordinary
-staging or compaction under disk pressure.
+readable through existing snapshot pins. A preselection space or quota
+failure creating a private layout leaves the old cut and reserve selected.
+An uncertain selection fences the handle and keeps the candidate files for
+Full recovery. After an ordinary mutation attempt or a published checkpoint,
+reopen before `ApplyReserved`. These operations neither renew the finite
+allowance nor guarantee ordinary writes or maintenance under disk pressure.
 
-Source-order `Compact`, ordinary rotation, explicit INDEX checkpoint/refresh,
-and explicit parity publication remain unsupported on a reserved store,
+Source-order `Compact`, explicit INDEX checkpoint/refresh, and explicit
+parity publication remain unsupported on a reserved store,
 including after exhaustion. Backup needs ordinary destination space and
 copies only selected DATA prefixes, clearing both enrollments. There is no
 in-place renewal or unenrollment. To resize the allowance or renew it, back
@@ -385,6 +391,7 @@ Use `errors.Is` for category/underlying causes and `errors.As` for `*OpError`,
 | Backup or restore finds an existing destination, including an `EEXIST` from the no-replace rename | `NotApplied`, matching `fs.ErrExist` | Choose a new destination to retry |
 | Other backup or restore destination rename failures, or a parent directory sync failure after rename | `Unknown`, matching `ErrCommitUncertain` for the destination | Inspect the destination before retry. A backup source can continue serving requests after a destination failure |
 | Preliminary log rotation fails during `Compact` | `NotApplied` for the checkpoint, even if the rotation selected a new active log | An I/O failure during publication requires close/reopen |
+| Unpublished reserved-store rotation ENOSPC/EDQUOT | `NotApplied`, matching `ErrNoSpace`; selected DATA and allowance unchanged | May retry on the same healthy handle |
 | Unpublished checkpoint ENOSPC/EDQUOT | Selected sources retained; cleanup errors joined | May remain healthy |
 | Cleanup after a durable checkpoint | Committed maintenance error | Valid logical image; retry cleanup |
 

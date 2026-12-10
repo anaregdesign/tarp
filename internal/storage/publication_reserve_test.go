@@ -1,13 +1,81 @@
 package storage
 
 import (
+	"bytes"
 	"errors"
 	"math"
+	"os"
+	"path/filepath"
+	"syscall"
 	"testing"
 
 	"github.com/anaregdesign/tarp/internal/format"
 	"github.com/anaregdesign/tarp/internal/publication"
 )
+
+func TestReservedOrdinaryAppendDiscardsPrivateRotationOnNoSpace(t *testing.T) {
+	dir := t.TempDir()
+	s, err := openTestStore(t, dir, Config{TargetSegmentBytes: 8192, Handles: 1}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	healthy := func() error { return nil }
+	old, err := s.Append(format.Put, []byte("old"), []byte("selected"), healthy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	selector := filepath.Join(dir, "CURRENT")
+	selectorBytes, err := os.ReadFile(selector)
+	if err != nil {
+		t.Fatal(err)
+	}
+	priorBytes, err := os.ReadFile(old.Segment.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// This test stops in the private DATA write, before ext4 extent verification.
+	s.reserveEnrolled = true
+	s.Current.Recovery = format.RecoveryLimits{MaxUserSequence: 20, MaxKeyBytes: 64}
+	s.Current.Reserve = format.PublicationReserve{DataEnd: 4096, BatchBytes: 388, Remaining: 2}
+	before := s.Current
+	var candidate *DataSegment
+	s.IO = &IO{WriteAt: func(f *os.File, b []byte, off int64) (int, error) {
+		if candidate != nil && f.Name() == candidate.Path && off == format.SegmentHeaderBytes {
+			n, err := f.WriteAt(b[:1], off)
+			return n, errors.Join(err, syscall.ENOSPC)
+		}
+		return f.WriteAt(b, off)
+	}}
+	entries := []MixedEntry{
+		{Kind: format.Put, Key: []byte("new"), Value: bytes.Repeat([]byte("v"), 4200)},
+		{Kind: format.Delete, Key: []byte("old")},
+	}
+	_, err = s.AppendMixedBatchPrepared(entries, healthy, func(i int, loc Location) error {
+		if i == 0 {
+			candidate = loc.Segment
+			if candidate == old.Segment || loc.RecordOffset != format.SegmentHeaderBytes {
+				t.Fatalf("batch did not prepare final locations in private DATA: %+v", loc)
+			}
+		}
+		return nil
+	}, nil, false)
+	var failed *Fault
+	if !errors.Is(err, syscall.ENOSPC) || !errors.As(err, &failed) || failed.Outcome != publication.NotApplied || failed.Unsafe {
+		t.Fatalf("private rotation should return a retryable space failure: %v", err)
+	}
+	if s.Current != before || candidate == nil || s.Segments[candidate.ID] != nil {
+		t.Fatalf("failed rotation published state: %+v -> %+v", before, s.Current)
+	}
+	if _, err := os.Stat(candidate.Path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("known-unpublished DATA was not discarded: %v", err)
+	}
+	for path, want := range map[string][]byte{selector: selectorBytes, old.Segment.Path: priorBytes} {
+		if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, want) {
+			t.Fatalf("refusal changed %s: %v", path, err)
+		}
+	}
+}
 
 func TestReservedAppendPreservesEachHeadroom(t *testing.T) {
 	base := format.Frontier{PublicationGeneration: 10, LastUserSequence: 4, ActiveCommittedEndOffset: 2048,
@@ -19,14 +87,14 @@ func TestReservedAppendPreservesEachHeadroom(t *testing.T) {
 		count uint64
 		size  int64
 	}{
-		{"reserved DATA bytes", func(*format.Frontier) {}, 1, 849},
-		{"reserved sequences", func(f *format.Frontier) { f.LastUserSequence = 6 }, 1, 200},
-		{"reserved generations", func(f *format.Frontier) { f.PublicationGeneration = math.MaxUint64 - 3 }, 1, 200},
+		{"new DATA cannot fit reserved tail", func(*format.Frontier) {}, 1, 2833},
+		{"reserved sequences", func(f *format.Frontier) { f.LastUserSequence = 6 }, 1, 849},
+		{"reserved generations", func(f *format.Frontier) { f.PublicationGeneration = math.MaxUint64 - 3 }, 1, 849},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			before := base
 			test.limit(&before)
-			s := &Store{Current: before}
+			s := &Store{Current: before, Config: Config{TargetSegmentBytes: 4096}}
 			expectReserveRefusal(t, func() error {
 				_, _, err := s.appendRecords(appendData{size: test.size, prepare: func(*DataSegment, int64) error {
 					t.Fatal("out-of-envelope append reached index preparation")
@@ -37,8 +105,8 @@ func TestReservedAppendPreservesEachHeadroom(t *testing.T) {
 			if s.Current != before {
 				t.Fatal("refusal changed the selected frontier")
 			}
-			candidate, err := s.planReservedAppend(400, before.LastUserSequence+2, true)
-			if err != nil || candidate.Reserve.Remaining != before.Reserve.Remaining-1 ||
+			candidate, rotate, err := s.planReservedAppend(400, before.LastUserSequence+2, true)
+			if err != nil || rotate || candidate.Reserve.Remaining != before.Reserve.Remaining-1 ||
 				candidate.ActiveCommittedEndOffset != before.ActiveCommittedEndOffset+400 ||
 				candidate.LastUserSequence != before.LastUserSequence+2 ||
 				candidate.PublicationGeneration != before.PublicationGeneration+1 || s.Current != before {
@@ -47,14 +115,19 @@ func TestReservedAppendPreservesEachHeadroom(t *testing.T) {
 		})
 	}
 
-	s := &Store{Current: base}
-	if _, err := s.planReservedAppend(848, base.LastUserSequence+2, false); err != nil {
-		t.Fatalf("ordinary append using exactly unreserved headroom: %v", err)
+	s := &Store{Current: base, Config: Config{TargetSegmentBytes: 4096}}
+	if next, rotate, err := s.planReservedAppend(848, base.LastUserSequence+2, false); err != nil || rotate ||
+		next.ActiveCommittedEndOffset != 2896 || next.Reserve != base.Reserve {
+		t.Fatalf("ordinary append using exactly unreserved headroom: %+v, rotate=%t, %v", next, rotate, err)
 	}
-	_, err := s.planReservedAppend(401, base.LastUserSequence+2, true)
+	if next, rotate, err := s.planReservedAppend(849, base.LastUserSequence+2, false); err != nil || !rotate ||
+		next.ActiveCommittedEndOffset != format.SegmentHeaderBytes+849 || next.Reserve != base.Reserve {
+		t.Fatalf("ordinary append transferring the reserve: %+v, rotate=%t, %v", next, rotate, err)
+	}
+	_, _, err := s.planReservedAppend(401, base.LastUserSequence+2, true)
 	expectReserveRefusal(t, err)
 	s.Current.Reserve.Remaining = 0
-	_, err = s.planReservedAppend(200, base.LastUserSequence+1, true)
+	_, _, err = s.planReservedAppend(200, base.LastUserSequence+1, true)
 	expectReserveRefusal(t, err)
 }
 

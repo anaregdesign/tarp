@@ -90,8 +90,14 @@ func (s *Store) publishCatalogMetadata(catalog format.Catalog, candidate format.
 	return s.publishCatalogEdit(catalog, s.catalogEntries.Len(), 0, nil, candidate, actor, nil)
 }
 
-func (s *Store) publishStagedCatalogAppend(catalog format.Catalog, inserted []format.CatalogEntry, candidate format.Frontier, layout *reservedLayout) error {
-	const actor = "staged."
+func (s *Store) publishLogAppend(catalog format.Catalog, inserted []format.CatalogEntry, candidate format.Frontier, actor string, layout *reservedLayout) (result error) {
+	defer func() {
+		var failure *Fault
+		if errors.As(result, &failure) && failure.Outcome == publication.NotApplied {
+			// Only unselected DATA and metadata were written.
+			failure.Unsafe = false
+		}
+	}()
 	start := s.catalogEntries.Len()
 	entries := s.catalogEntries.splice(start, 0, inserted)
 	if len(s.catalogChain) > maxCatalogEdits {

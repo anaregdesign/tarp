@@ -108,7 +108,7 @@ func (a *StagedAppend) roll(attempt *commitstats.Attempt) error {
 			return fault("staged.data.close", publication.NotApplied, false, err)
 		}
 		file := a.files[len(a.files)-1]
-		a.sealed = append(a.sealed, stagedLogEntry(file, a.first, a.last))
+		a.sealed = append(a.sealed, rawLogEntry(file, a.first, a.last))
 		file.activeDigest = nil
 	}
 	file, err := a.store.reserveSegment(format.RawLogKind)
@@ -136,9 +136,34 @@ func (a *StagedAppend) roll(attempt *commitstats.Attempt) error {
 	return nil
 }
 
-func stagedLogEntry(file *DataSegment, first, last uint64) format.CatalogEntry {
+func rawLogEntry(file *DataSegment, first, last uint64) format.CatalogEntry {
 	return format.CatalogEntry{ID: file.ID, Bytes: file.Size.Load(), Kind: format.RawLogKind,
 		FirstSequence: first, LastSequence: last, DataFileDigest: [sha256.Size]byte(file.activeDigest.Sum(nil))}
+}
+
+func (s *Store) priorActiveLogEntry() (format.CatalogEntry, error) {
+	c := s.Current
+	if c.ActiveCommittedEndOffset == format.SegmentHeaderBytes {
+		return format.CatalogEntry{}, nil
+	}
+	entry := rawLogEntry(s.Segments[c.ActiveID], s.sealedThroughSequence()+1, c.LastUserSequence)
+	if c.Reserve.DataEnd > entry.Bytes {
+		blocks := c.Reserve.DataEnd / format.ReservedDataBlockBytes
+		if blocks > math.MaxUint32 {
+			return format.CatalogEntry{}, reserveRefusal("old active DATA physical length cannot be sealed in this layout")
+		}
+		entry.PhysicalBlocks = uint32(blocks)
+	}
+	return entry, nil
+}
+
+func (s *Store) finishPriorActiveLog(previous *DataSegment, entry format.CatalogEntry) {
+	previous.activeDigest = nil
+	if entry.ID != 0 {
+		previous.markSealed(s.Catalog.UUID, entry)
+	} else {
+		s.retireData(previous)
+	}
 }
 
 func (a *StagedAppend) sync(attempt *commitstats.Attempt) error {
@@ -196,16 +221,11 @@ func (a *StagedAppend) Publish(ctx context.Context, healthy func() error, attemp
 	active := a.files[len(a.files)-1]
 	count := len(a.files)
 	inserted := a.sealed
-	var previousEntry format.CatalogEntry
-	if candidate.ActiveCommittedEndOffset > format.SegmentHeaderBytes {
-		previousEntry = stagedLogEntry(previous, s.sealedThroughSequence()+1, candidate.LastUserSequence)
-		if candidate.Reserve.DataEnd > previousEntry.Bytes {
-			blocks := candidate.Reserve.DataEnd / format.ReservedDataBlockBytes
-			if blocks > math.MaxUint32 {
-				return 0, reserveRefusal("old active DATA physical length cannot be sealed in this layout")
-			}
-			previousEntry.PhysicalBlocks = uint32(blocks)
-		}
+	previousEntry, err := s.priorActiveLogEntry()
+	if err != nil {
+		return 0, err
+	}
+	if previousEntry.ID != 0 {
 		inserted = make([]format.CatalogEntry, 1, len(a.sealed)+1)
 		inserted[0] = previousEntry
 		inserted = append(inserted, a.sealed...)
@@ -222,25 +242,16 @@ func (a *StagedAppend) Publish(ctx context.Context, healthy func() error, attemp
 	// The MANIFEST directory sync also makes all staged DATA names durable
 	// before the replacement CURRENT can select them.
 	attempt.Begin(commitstats.CurrentPublication)
-	err := s.publishStagedCatalogAppend(catalog, inserted, candidate, layout)
+	err = s.publishLogAppend(catalog, inserted, candidate, "staged.", layout)
 	if err != nil {
 		var failure *Fault
 		if errors.As(err, &failure) {
 			a.keepFiles = failure.Outcome == publication.Unknown
-			if failure.Outcome == publication.NotApplied {
-				// Only unselected DATA and metadata were written.
-				failure.Unsafe = false
-			}
 		}
 		return 0, err
 	}
 	a.keepFiles = true
-	previous.activeDigest = nil
-	if previousEntry.ID != 0 {
-		previous.markSealed(catalog.UUID, previousEntry)
-	} else {
-		s.retireData(previous)
-	}
+	s.finishPriorActiveLog(previous, previousEntry)
 	for i, file := range a.files {
 		s.Segments[file.ID] = file
 		if i < len(a.sealed) {

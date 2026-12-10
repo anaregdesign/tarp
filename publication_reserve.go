@@ -10,7 +10,8 @@ import (
 // PublicationReserve sizes a finite allowance in one active DATA segment.
 // Each batch reserves BatchBytes of encoded DATA, two user sequences, and
 // one publication generation. ForegroundBytes requests additional ordinary
-// append space. See the durability contract for sizing and limitations.
+// append space in the initial active segment only. See the durability contract
+// for sizing and limitations.
 type PublicationReserve = storage.PublicationReserve
 
 // ProvisionPublicationReserve enrolls a closed, initialized database already

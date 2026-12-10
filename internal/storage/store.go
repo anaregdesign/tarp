@@ -666,6 +666,71 @@ func (s *Store) rotate(initialRecords appendData, lastSequence uint64, healthy f
 	return nil
 }
 
+func (s *Store) rotateReserved(data appendData, candidate format.Frontier, healthy func() error) (result error) {
+	previous := s.Segments[s.Current.ActiveID]
+	entry, err := s.priorActiveLogEntry()
+	if err != nil {
+		return err
+	}
+	segment, err := s.reserveSegment(format.RawLogKind)
+	if err != nil {
+		return fault("rotation.identity", publication.NotApplied, false, err)
+	}
+	if data.prepare != nil {
+		if err := data.prepare(segment, format.SegmentHeaderBytes); err != nil {
+			s.nextID-- // No DATA file was created under this identity.
+			return err
+		}
+	}
+	fd, err := os.OpenFile(segment.Path, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
+	if err != nil {
+		return fault("rotation.segment", publication.NotApplied, false, err)
+	}
+	defer func() {
+		if s.active == fd {
+			return
+		}
+		result = errors.Join(result, fd.Close())
+		var failed *Fault
+		if errors.As(result, &failed) && failed.Outcome == publication.Unknown {
+			return
+		}
+		err := s.IO.Do("rotation.discard.data", func() error { return os.Remove(segment.Path) })
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			s.retireData(segment)
+			result = errors.Join(result, err)
+		}
+		if err := s.IO.SyncDir(s.Dir, "rotation.discard.dirsync"); err != nil {
+			s.retireSyncPending = true
+			result = errors.Join(result, err)
+		}
+	}()
+	if err := segment.initializeFile(fd, s.Current.UUID, s.IO, "rotation.segment", data); err != nil {
+		return fault("rotation.segment", publication.NotApplied, false, err)
+	}
+	if err := healthy(); err != nil {
+		return fault("commit.health", publication.NotApplied, true, err)
+	}
+	catalog := s.Catalog
+	candidate.ActiveID, catalog.ActiveID = segment.ID, segment.ID
+	var inserted []format.CatalogEntry
+	if entry.ID != 0 {
+		inserted = []format.CatalogEntry{entry}
+	}
+	layout := &reservedLayout{ctx: context.Background(), active: fd}
+	if err := s.publishLogAppend(catalog, inserted, candidate, "rotation.", layout); err != nil {
+		return err
+	}
+	s.finishPriorActiveLog(previous, entry)
+	s.Segments[segment.ID] = segment
+	old := s.active
+	s.active = fd
+	if err := errors.Join(old.Close(), s.IO.Check("rotation.close:after")); err != nil {
+		return fault("rotation.close", publication.Committed, true, err)
+	}
+	return nil
+}
+
 // Entry holds caller-owned bytes for an append.
 type Entry struct {
 	Key, Value []byte
@@ -818,10 +883,19 @@ func (s *Store) appendRecords(data appendData, lastSequence uint64, healthy func
 	offset := s.Current.ActiveCommittedEndOffset
 	candidate := s.Current
 	if reserved || candidate.Reserve.Enabled() {
+		var rotate bool
 		var err error
-		candidate, err = s.planReservedAppend(data.size, lastSequence, reserved)
+		candidate, rotate, err = s.planReservedAppend(data.size, lastSequence, reserved)
 		if err != nil {
 			return nil, 0, err
+		}
+		if rotate {
+			attempt.SetPath(commitstats.RotationPath)
+			attempt.Begin(commitstats.Rotation)
+			if err := s.rotateReserved(data, candidate, healthy); err != nil {
+				return nil, 0, err
+			}
+			return s.Segments[s.Current.ActiveID], format.SegmentHeaderBytes, nil
 		}
 	} else if offset > format.SegmentHeaderBytes && offset > s.Config.TargetSegmentBytes-data.size {
 		attempt.SetPath(commitstats.RotationPath)
