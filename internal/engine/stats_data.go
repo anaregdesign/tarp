@@ -59,16 +59,18 @@ func (db *DB) sealActive() error {
 	return err
 }
 
-// checkpointDataTotals counts only the immutable prefix being replaced. The
-// active file captured alongside it belongs to the tail of the new catalog.
-func checkpointDataTotals(capture *storage.Capture, outputs []format.CatalogEntry) (old, next dataTotals) {
+// checkpointDataTotals omits the active file unless the checkpoint replaces it.
+func checkpointDataTotals(capture *storage.Capture, outputs []format.CatalogEntry, replaceActive bool) (old, next dataTotals) {
 	for _, source := range capture.Segments {
-		if source.Entry.ID != capture.Current.ActiveID {
+		if source.Entry.ID != capture.Current.ActiveID || replaceActive {
 			old.addSegment(source.Entry.Bytes, source.Segment.DeleteBytes.Load())
 		}
 	}
 	for _, entry := range outputs {
 		next.addSegment(entry.Bytes, 0)
+	}
+	if replaceActive {
+		next.addSegment(format.SegmentHeaderBytes, 0)
 	}
 	return old, next
 }

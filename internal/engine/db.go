@@ -78,7 +78,9 @@ type DB struct {
 	memoryRemap *memoryCheckpointRemap
 	// Protected by writer. Selected DATA accounting can be incomplete until
 	// relocation finishes after a checkpoint or cleaning publication.
-	layoutRemapping bool
+	layoutRemapping   bool
+	reserveMutated    bool   // Writer gate; no further reserved work on this handle.
+	mixedReserveLimit uint32 // Immutable input limit; zero is not mixed enrollment.
 
 	// Keep the workers last so their growth cannot shift the fields used by Get.
 	readSegments scanSegmentSets
@@ -97,7 +99,11 @@ func Open(dir string, opts Options) (*DB, error) {
 
 // OpenContext optionally requires an initialized database.
 func OpenContext(ctx context.Context, dir string, opts Options, existingOnly bool) (*DB, error) {
-	return openDB(ctx, dir, opts, existingOnly, nil, nil)
+	return openDB(ctx, dir, opts, existingOnly, false, nil, nil)
+}
+
+func OpenEnrolledFull(ctx context.Context, dir string, opts Options) (*DB, error) {
+	return openDB(ctx, dir, opts, true, true, nil, nil)
 }
 
 // OpenWithIO attaches storage event hooks before recovery and worker startup.
@@ -107,10 +113,10 @@ func OpenWithIO(dir string, opts Options, fs *storage.IO) (*DB, error) {
 
 // OpenWithHooks attaches engine and storage hooks before the first worker pass.
 func OpenWithHooks(dir string, opts Options, fs *storage.IO, hooks *Hooks) (*DB, error) {
-	return openDB(context.Background(), dir, opts, false, fs, hooks)
+	return openDB(context.Background(), dir, opts, false, false, fs, hooks)
 }
 
-func openDB(ctx context.Context, dir string, opts Options, existingOnly bool, fs *storage.IO, hooks *Hooks) (*DB, error) {
+func openDB(ctx context.Context, dir string, opts Options, existingOnly, requireRecovery bool, fs *storage.IO, hooks *Hooks) (*DB, error) {
 	if ctx == nil {
 		return nil, validContextError("open")
 	}
@@ -121,21 +127,15 @@ func openDB(ctx context.Context, dir string, opts Options, existingOnly bool, fs
 	if err != nil {
 		return nil, err
 	}
-	cfg := storage.Config{
-		IndexedOpen: opts.OpenValidation == Indexed, ValueCacheBudgetBytes: opts.ValueCacheBudgetBytes,
-		MaxRecordBytes: opts.MaxRecordBytes, TargetSegmentBytes: opts.TargetSegmentBytes, Handles: opts.ReadFileHandles,
-		RecoveryCapacity: opts.RecoveryCapacity,
+	if requireRecovery && !opts.RecoveryCapacity.Enabled() {
+		return nil, operationError("open", "options", fmt.Errorf("%w: supply the selected RecoveryCapacity limits", ErrRecoveryCapacity))
 	}
-	s, keys, err := storage.OpenIndexed(ctx, dir, cfg, existingOnly, fs, func(s *storage.Store) (index.Backend, error) {
-		if open := s.RecoveryScratch(); open != nil {
-			return btree.NewWithScratch(opts.BTreeMemoryBudgetBytes/2, open)
-		}
-		return openIndex(s, opts.IndexMode, opts.BTreeMemoryBudgetBytes/2)
-	}, opts.importCheckpoint, opts.fastCheckpointImporter())
+	s, keys, err := openStore(ctx, dir, opts, existingOnly, fs, requireRecovery)
 	if err != nil {
 		return nil, operationError("open", "recovery", err)
 	}
 	db := &DB{opts: opts, store: s, keys: keys, segments: make(map[uint64]*storage.DataSegment), cache: cache.New(opts.ValueCacheBudgetBytes), closed: make(chan struct{}), hooks: hooks}
+	db.mixedReserveLimit = s.Current.Reserve.BatchRecords
 	if opts.CommitTelemetry {
 		db.commitStats = new(commitstats.Recorder)
 	}
@@ -159,6 +159,20 @@ func openDB(ctx context.Context, dir string, opts Options, existingOnly bool, fs
 	}
 	db.startMaintenance()
 	return db, nil
+}
+
+func openStore(ctx context.Context, dir string, opts Options, existingOnly bool, fs *storage.IO, requireRecovery bool) (*storage.Store, index.Backend, error) {
+	cfg := storage.Config{
+		IndexedOpen: opts.OpenValidation == Indexed, ValueCacheBudgetBytes: opts.ValueCacheBudgetBytes,
+		MaxRecordBytes: opts.MaxRecordBytes, TargetSegmentBytes: opts.TargetSegmentBytes, Handles: opts.ReadFileHandles,
+		RecoveryCapacity: opts.RecoveryCapacity, RequireRecoveryEnrollment: requireRecovery,
+	}
+	return storage.OpenIndexed(ctx, dir, cfg, existingOnly, fs, func(s *storage.Store) (index.Backend, error) {
+		if open := s.RecoveryScratch(); open != nil {
+			return btree.NewWithScratch(opts.BTreeMemoryBudgetBytes/2, open)
+		}
+		return openIndex(s, opts.IndexMode, opts.BTreeMemoryBudgetBytes/2)
+	}, opts.importCheckpoint, opts.fastCheckpointImporter())
 }
 
 func (db *DB) health() error {
@@ -383,9 +397,14 @@ func (db *DB) Delete(key []byte) (result error) {
 	return db.mutate(format.Delete, key, nil, attempt)
 }
 
-// lockMutation notifies automatic maintenance of queued writers and returns the
-// active file ID used to detect a rotation when releasing the writer gate.
-func (db *DB) lockMutation(attempt *commitstats.Attempt) uint64 {
+type writeCut struct {
+	active uint64
+	sealed int
+}
+
+// lockMutation notifies automatic maintenance of queued writers and captures
+// the selected layout under the writer gate.
+func (db *DB) lockMutation(attempt *commitstats.Attempt, reserved bool) writeCut {
 	db.cleaner.writers.Add(1)
 	hooks := db.hooks
 	if hooks != nil && hooks.WriterWait != nil {
@@ -393,16 +412,19 @@ func (db *DB) lockMutation(attempt *commitstats.Attempt) uint64 {
 	}
 	attempt.Begin(commitstats.WriterWait)
 	db.writer.Lock()
+	if !reserved && db.store.ReservedPublicationEnabled() {
+		db.reserveMutated = true
+	}
 	attempt.Begin(commitstats.Prepare)
 	if hooks != nil && hooks.WriterWait != nil {
 		hooks.WriterWait(true)
 	}
-	return db.store.Current.ActiveID
+	return writeCut{active: db.store.Current.ActiveID, sealed: db.store.CatalogEntries().Len()}
 }
 
-func (db *DB) unlockMutation(previousActive uint64, invalidatedSealed bool) {
-	rotated := previousActive != db.store.Current.ActiveID
-	if rotated {
+func (db *DB) unlockMutation(before writeCut, invalidatedSealed bool) {
+	rotated := before.active != db.store.Current.ActiveID
+	if db.store.CatalogEntries().Len() > before.sealed {
 		db.cleanerSealed()
 	}
 	if db.memoryRemap != nil {
@@ -427,9 +449,9 @@ func (db *DB) mutate(kind uint8, key, value []byte, attempt *commitstats.Attempt
 	if kind == format.Delete {
 		op = "delete"
 	}
-	previousActive := db.lockMutation(attempt)
+	before := db.lockMutation(attempt, false)
 	invalidatedSealed := false
-	defer func() { db.unlockMutation(previousActive, invalidatedSealed) }()
+	defer func() { db.unlockMutation(before, invalidatedSealed) }()
 	defer attempt.Stop()
 	if err := db.health(); err != nil {
 		return err
@@ -478,19 +500,17 @@ func (db *DB) mutate(kind uint8, key, value []byte, attempt *commitstats.Attempt
 	tx.Commit()
 	finished = true
 	invalidatedSealed = db.applyMutation(kind, entry, loc, old)
-	db.countWriteCommit(previousActive)
+	db.countWriteCommit(uint64(db.store.CatalogEntries().Len() - before.sealed))
 	return nil
 }
 
 // countWriteCommit runs once per published single or batch write under state.
-func (db *DB) countWriteCommit(previousActive uint64) {
+func (db *DB) countWriteCommit(addedSegments uint64) {
 	db.revision++
 	db.publishedSeq = db.store.Current.LastUserSequence
 	db.stats.WriteCommits++
-	if db.store.Current.ActiveID != previousActive {
-		db.stats.SelectedSegments++
-		db.stats.SelectedDataBytes += format.SegmentHeaderBytes
-	}
+	db.stats.SelectedSegments += addedSegments
+	db.stats.SelectedDataBytes += addedSegments * format.SegmentHeaderBytes
 }
 
 type ownedMutation struct {

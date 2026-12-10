@@ -2,6 +2,7 @@ package engine
 
 import (
 	"errors"
+	"fmt"
 	"slices"
 
 	"github.com/anaregdesign/tarp/internal/commitstats"
@@ -132,11 +133,19 @@ func (b PreparedMixedBatch) Commit() (result error) {
 	if err := b.db.health(); err != nil {
 		return err
 	}
-	return b.apply(attempt)
+	return b.apply(attempt, false)
 }
 
 // ApplyMixed validates, coalesces, and durably commits a mixed WriteBatch.
-func (db *DB) ApplyMixed(count int, opAt func(int) MixedOp) (result error) {
+func (db *DB) ApplyMixed(count int, opAt func(int) MixedOp) error {
+	return db.applyMixed(count, opAt, false)
+}
+
+func (db *DB) ApplyReservedMixed(count int, opAt func(int) MixedOp) error {
+	return db.applyMixed(count, opAt, true)
+}
+
+func (db *DB) applyMixed(count int, opAt func(int) MixedOp, reserved bool) (result error) {
 	if err := db.admit(); err != nil {
 		return err
 	}
@@ -147,33 +156,57 @@ func (db *DB) ApplyMixed(count int, opAt func(int) MixedOp) (result error) {
 	if err := db.health(); err != nil {
 		return err
 	}
+	opName := "Apply"
+	overwrite := reserved && db.mixedReserveLimit == 0
+	if reserved {
+		opName = "ApplyReserved"
+		if overwrite && (count < 1 || count > format.ReservedBatchMaxRecords) {
+			return operationError(applyReservedOp, "admission", fmt.Errorf("%w: requires one or two Put inputs", ErrPublicationReserve))
+		}
+		if !overwrite && (count < 1 || count > int(db.mixedReserveLimit)) {
+			return operationError(applyReservedOp, "admission", fmt.Errorf("%w: requires 1 to %d mixed inputs", ErrPublicationReserve, db.mixedReserveLimit))
+		}
+	}
 	if count == 0 {
 		return nil
 	}
 	batch, err := db.PrepareMixed(count, func(i int) (MixedOp, error) {
 		op := opAt(i)
-		return op, CheckBatchKey("Apply", i, op.Key)
+		if overwrite && op.Delete {
+			return op, operationError(applyReservedOp, "overwrite", fmt.Errorf("%w: deletes are not reserved replacements", ErrPublicationReserve))
+		}
+		return op, CheckBatchKey(opName, i, op.Key)
 	})
 	if err != nil {
 		return err
 	}
-	return batch.apply(attempt)
+	return batch.apply(attempt, reserved)
 }
 
-func (b PreparedMixedBatch) apply(attempt *commitstats.Attempt) error {
+func (b PreparedMixedBatch) apply(attempt *commitstats.Attempt, reserved bool) error {
 	db, records := b.db, b.records
 	if len(records) == 0 {
 		return nil
 	}
-	previousActive := db.lockMutation(attempt)
+	before := db.lockMutation(attempt, reserved)
 	invalidatedSealed := false
-	defer func() { db.unlockMutation(previousActive, invalidatedSealed) }()
+	defer func() { db.unlockMutation(before, invalidatedSealed) }()
 	defer attempt.Stop()
 	if err := db.health(); err != nil {
 		return err
 	}
 
-	const op = "apply"
+	op := "apply"
+	mixed := reserved && db.mixedReserveLimit != 0
+	if reserved {
+		op = applyReservedOp
+		if err := b.checkReserved(); err != nil {
+			return err
+		}
+		// Mixed work can continue on success. On failure after starting index
+		// work it must reopen, so failed COW attempts cannot grow the prefix.
+		db.reserveMutated = true
+	}
 	tx := db.keys.Begin()
 	finished := false
 	defer func() {
@@ -223,6 +256,9 @@ func (b PreparedMixedBatch) apply(attempt *commitstats.Attempt) error {
 	}
 
 	if len(surviving) == 0 {
+		if mixed {
+			db.reserveMutated = false
+		}
 		return nil
 	}
 	if err := db.checkWriteReserve(op, used); err != nil {
@@ -241,7 +277,7 @@ func (b PreparedMixedBatch) apply(attempt *commitstats.Attempt) error {
 		}
 	}
 
-	locations, err := db.store.AppendMixedBatchPrepared(surviving, db.health, prepare, attempt)
+	locations, err := db.store.AppendMixedBatchPrepared(surviving, db.health, prepare, attempt, reserved)
 	if err != nil {
 		db.storageFailure(err)
 		return operationError(op, "commit", err)
@@ -267,6 +303,9 @@ func (b PreparedMixedBatch) apply(attempt *commitstats.Attempt) error {
 			invalidatedSealed = true
 		}
 	}
-	db.countWriteCommit(previousActive)
+	db.countWriteCommit(uint64(db.store.CatalogEntries().Len() - before.sealed))
+	if mixed {
+		db.reserveMutated = false
+	}
 	return nil
 }

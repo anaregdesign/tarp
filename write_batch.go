@@ -14,10 +14,10 @@ type writeBatchOp struct {
 }
 
 // WriteBatch queues Put and idempotent Delete operations for atomic publication
-// via [DB.Apply]. Its zero value is ready to use. WriteBatch is not safe for
-// concurrent mutation without external synchronization. Pass the batch by pointer
-// after first use. During Apply, keep the batch unchanged. Call Put, Delete,
-// or Reset only after Apply returns.
+// via [DB.Apply] or, for reserved replacements, [DB.ApplyReserved]. Its zero
+// value is ready to use. WriteBatch is not safe for concurrent mutation without
+// external synchronization. Pass the batch by pointer after first use. Keep
+// the batch unchanged during either call.
 type WriteBatch struct {
 	ops   []writeBatchOp
 	arena []byte
@@ -103,13 +103,14 @@ func (b *WriteBatch) Reset() {
 // in one DATA segment after its header. If no records remain, Apply checks
 // database health and succeeds without writing, as it does for a nil batch.
 func (db *DB) Apply(batch *WriteBatch) error {
-	count := batch.Len()
-	return (*engine.DB)(db).ApplyMixed(count, func(i int) engine.MixedOp {
-		op := batch.ops[i]
-		return engine.MixedOp{
-			Key:    batch.arena[op.keyStart:op.valueStart],
-			Value:  batch.arena[op.valueStart:op.end],
-			Delete: op.isDelete,
-		}
-	})
+	return (*engine.DB)(db).ApplyMixed(batch.Len(), batch.mixedOp)
+}
+
+func (b *WriteBatch) mixedOp(i int) engine.MixedOp {
+	op := b.ops[i]
+	return engine.MixedOp{
+		Key:    b.arena[op.keyStart:op.valueStart],
+		Value:  b.arena[op.valueStart:op.end],
+		Delete: op.isDelete,
+	}
 }

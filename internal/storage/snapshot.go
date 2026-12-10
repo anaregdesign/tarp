@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 
 	"github.com/anaregdesign/tarp/internal/format"
 	"github.com/anaregdesign/tarp/internal/index"
@@ -60,10 +61,18 @@ func (s *Store) Capture() (*Capture, error) {
 // PortableCatalog materializes a standalone base so an archive depends only
 // on the captured DATA and metadata. Encode after releasing the writer gate.
 func (c *Capture) PortableCatalog() (format.Frontier, []byte) {
-	manifest := format.EncodeCatalog(c.Catalog)
+	catalog := c.Catalog
+	if c.Current.Reserve.Enabled() {
+		catalog.Entries = slices.Clone(catalog.Entries)
+		for i := range catalog.Entries {
+			catalog.Entries[i].PhysicalBlocks = 0
+		}
+	}
+	manifest := format.EncodeCatalog(catalog)
 	frontier := c.Current
 	frontier.ManifestDigest = sha256.Sum256(manifest)
 	frontier.Recovery = format.RecoveryLimits{}
+	frontier.Reserve = format.PublicationReserve{}
 	return frontier, manifest
 }
 

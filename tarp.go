@@ -112,6 +112,25 @@ func OpenExisting(ctx context.Context, dir string, opts Options) (*DB, error) {
 	return (*DB)(db), err
 }
 
+// OpenEnrolledFull reopens an existing database under its original directory
+// lock. It requires [Full], [IndexBTree], matching nonzero RecoveryCapacity
+// limits already selected in CURRENT, and their initialized ext4 arena. It
+// uses the selected provision for Full replay without ordinary scratch,
+// creating a database, enrolling it, or publishing a new CURRENT.
+//
+// The context controls recovery, not the lifetime of the returned DB. Call
+// [DB.Close] to release the directory. As with other protected Full opens,
+// recovery may trim uncommitted DATA or retire unreachable files, and Close
+// does not publish an INDEX checkpoint or parity. This is not a read-only
+// handle and does not provide any new write capacity.
+//
+// A missing database matches fs.ErrNotExist. Missing or mismatched enrollment
+// and deficient recovery backing match [ErrRecoveryCapacity].
+func OpenEnrolledFull(ctx context.Context, dir string, opts Options) (*DB, error) {
+	db, err := engine.OpenEnrolledFull(ctx, dir, engine.Options(opts))
+	return (*DB)(db), err
+}
+
 // Get returns an independently owned value. A missing key returns [ErrNotFound].
 // If its sealed DATA cannot supply the value, Get may return [ErrDataUnavailable].
 func (db *DB) Get(key []byte) ([]byte, error) {
@@ -286,7 +305,9 @@ type CompactOption struct {
 }
 
 // WithKeyOrder writes the retained snapshot records in encoded-key order.
-// Concurrent writes after the checkpoint cutoff form the next log suffix.
+// Without a publication reserve, concurrent writes after the checkpoint
+// cutoff form the next log suffix. With a reserve, the ordered checkpoint
+// refuses if a concurrent write changes the captured frontier.
 // On the same handle, later ordered calls reuse unchanged snapshot segments.
 // A healthy ordered checkpoint with no later writes or pending cleanup is a no-op.
 func WithKeyOrder() CompactOption {

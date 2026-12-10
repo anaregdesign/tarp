@@ -3,6 +3,7 @@ package storage
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -16,6 +17,56 @@ import (
 	"github.com/anaregdesign/tarp/internal/index/btree"
 	"github.com/anaregdesign/tarp/internal/index/memory"
 )
+
+func TestPaddedReservedLogValidatesOnlySelectedPrefix(t *testing.T) {
+	dir := t.TempDir()
+	uuid := [16]byte{1}
+	prefix := append(format.EncodeSegmentHeader(format.SegmentHeader{UUID: uuid, ID: 1, Kind: format.RawLogKind}),
+		format.EncodeRecord(format.Put, 1, []byte("committed"), []byte("value"))...)
+	physical := make([]byte, format.ReservedDataBlockBytes)
+	copy(physical, prefix)
+	copy(physical[len(prefix):], format.EncodeRecord(format.Put, 2, []byte("unselected"), []byte("discarded")))
+	catalog := format.Catalog{UUID: uuid, ActiveID: 2, Entries: []format.CatalogEntry{{
+		ID: 1, Kind: format.RawLogKind, Bytes: int64(len(prefix)), PhysicalBlocks: 1,
+		FirstSequence: 1, LastSequence: 1, DataFileDigest: sha256.Sum256(prefix),
+	}}}
+	manifest := format.EncodeCatalog(catalog)
+	frontier := format.Frontier{UUID: uuid, ActiveID: 2, ActiveCommittedEndOffset: format.SegmentHeaderBytes,
+		LastUserSequence: 1, PublicationGeneration: 2, ManifestID: 3, ManifestDigest: sha256.Sum256(manifest),
+		Recovery: format.RecoveryLimits{MaxUserSequence: 3, MaxKeyBytes: 32},
+		Reserve:  format.PublicationReserve{DataEnd: format.ReservedDataBlockBytes, BatchBytes: 388, Remaining: 1}}
+	sealed := filepath.Join(dir, DataName(uuid, 1))
+	for name, data := range map[string][]byte{
+		DataName(uuid, 1):     physical,
+		DataName(uuid, 2):     format.EncodeSegmentHeader(format.SegmentHeader{UUID: uuid, ID: 2, Kind: format.RawLogKind}),
+		ManifestName(uuid, 3): manifest,
+		"CURRENT":             format.EncodeFrontier(frontier),
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), data, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	image, err := Validate(t.Context(), dir)
+	if err != nil || image.LiveKeys != 1 {
+		t.Fatalf("validated image=%+v: %v", image, err)
+	}
+	if got := image.Segments[1].Size.Load(); got != int64(len(prefix)) {
+		t.Fatalf("counted surplus as selected DATA: %d", got)
+	}
+	capture := Capture{Current: image.Current, Catalog: image.Catalog}
+	portable, data := capture.PortableCatalog()
+	layout, err := format.DecodeCatalog(data)
+	if err != nil || portable.Reserve.Enabled() || portable.Recovery.Enabled() ||
+		layout.Entries[0].PhysicalBytes() != int64(len(prefix)) || capture.Catalog.Entries[0].PhysicalBytes() != int64(len(physical)) {
+		t.Fatalf("portable backup or capture has wrong lengths: %+v, %v", layout, err)
+	}
+	if err := os.Truncate(sealed, int64(len(prefix))); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Validate(t.Context(), dir); !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("validation accepted a padded log truncated to its selected length: %v", err)
+	}
+}
 
 // A late invalid Delete must discard all provisional live addresses, including
 // a history longer than the generic fallback's transaction chunk. Retrying the

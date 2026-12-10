@@ -18,14 +18,19 @@ import (
 )
 
 const (
-	SegmentHeaderBytes = 64
-	RecordHeaderBytes  = entrysize.RecordHeaderBytes
-	FrontierBytes      = 128
-	RawLogKind         = 1
-	SnapshotKind       = 2
-	CleanedLogKind     = 3
-	Put                = 1
-	Delete             = 2
+	SegmentHeaderBytes      = 64
+	RecordHeaderBytes       = entrysize.RecordHeaderBytes
+	FrontierBytes           = 128
+	ReservedFrontierBytes   = 144
+	ReservedBatchMaxRecords = 2
+	ReservedBatchMinBytes   = ReservedBatchMaxRecords * (RecordHeaderBytes + 1)
+	MaxMixedReserveRecords  = math.MaxUint16
+	ReservedDataBlockBytes  = 4096
+	RawLogKind              = 1
+	SnapshotKind            = 2
+	CleanedLogKind          = 3
+	Put                     = 1
+	Delete                  = 2
 )
 
 var (
@@ -265,6 +270,7 @@ type Frontier struct {
 	ActiveCommittedEndOffset          int64
 	LastUserSequence                  uint64
 	Recovery                          RecoveryLimits
+	Reserve                           PublicationReserve
 }
 
 // RecoveryLimits binds the recovery envelope to CURRENT. Both limits are zero
@@ -275,10 +281,41 @@ type RecoveryLimits struct {
 
 func (r RecoveryLimits) Enabled() bool { return r != (RecoveryLimits{}) }
 
+// PublicationReserve binds the fixed active DATA extent and remaining
+// publications to the selected cut. Zero remaining still means enrolled.
+type PublicationReserve struct {
+	DataEnd               int64
+	BatchBytes, Remaining uint32
+	BatchRecords          uint32 // Zero in the overwrite-only variant.
+}
+
+func (r PublicationReserve) Enabled() bool { return r != (PublicationReserve{}) }
+
+func (r PublicationReserve) RecordLimit() uint32 {
+	if r.BatchRecords == 0 {
+		return ReservedBatchMaxRecords
+	}
+	return r.BatchRecords
+}
+
+func (r PublicationReserve) ValidBatchLimits() bool {
+	if r.BatchRecords == 0 {
+		return r.BatchBytes >= ReservedBatchMinBytes
+	}
+	return r.BatchRecords <= MaxMixedReserveRecords && r.BatchBytes >= RecordHeaderBytes+1
+}
+
+func (f Frontier) EncodedBytes() int {
+	if f.Reserve.Enabled() {
+		return ReservedFrontierBytes
+	}
+	return FrontierBytes
+}
+
 func EncodeFrontier(f Frontier) []byte {
-	b := make([]byte, FrontierBytes)
+	b := make([]byte, f.EncodedBytes())
 	copy(b, "TARPHEAD")
-	order.PutUint16(b[10:], FrontierBytes)
+	order.PutUint16(b[10:], uint16(len(b)))
 	copy(b[16:], f.UUID[:])
 	order.PutUint64(b[32:], f.PublicationGeneration)
 	order.PutUint64(b[40:], f.ManifestID)
@@ -288,7 +325,19 @@ func EncodeFrontier(f Frontier) []byte {
 	order.PutUint64(b[96:], f.LastUserSequence)
 	order.PutUint64(b[104:], f.Recovery.MaxUserSequence)
 	order.PutUint64(b[112:], f.Recovery.MaxKeyBytes)
-	order.PutUint32(b[124:], crc32.Checksum(b[:124], table))
+	if f.Reserve.Enabled() {
+		version := uint16(1)
+		if f.Reserve.BatchRecords != 0 {
+			version = 2
+		}
+		order.PutUint16(b[8:], version)
+		order.PutUint64(b[120:], uint64(f.Reserve.DataEnd))
+		order.PutUint32(b[128:], f.Reserve.BatchBytes)
+		order.PutUint32(b[132:], f.Reserve.Remaining)
+		order.PutUint32(b[136:], f.Reserve.BatchRecords)
+	}
+	end := len(b) - 4
+	order.PutUint32(b[end:], crc32.Checksum(b[:end], table))
 	return b
 }
 
@@ -309,11 +358,24 @@ func DecodeFrontier(b []byte) (Frontier, error) {
 	if err := CheckFrontierSignature(b); err != nil {
 		return f, err
 	}
-	if len(b) != FrontierBytes {
+	if len(b) != FrontierBytes && len(b) != ReservedFrontierBytes {
 		return f, bad("frontier length")
 	}
-	if !zero(b[8:10]) || order.Uint16(b[10:]) != FrontierBytes || !zero(b[12:16]) || !zero(b[120:124]) ||
-		crc32.Checksum(b[:124], table) != order.Uint32(b[124:]) {
+	version, reserved := order.Uint16(b[8:]), 120
+	if len(b) == ReservedFrontierBytes {
+		if version != 1 && version != 2 {
+			return f, bad("frontier version")
+		}
+		reserved = 136
+		if version == 2 {
+			reserved = 140
+		}
+	} else if version != 0 {
+		return f, bad("frontier version")
+	}
+	checksum := len(b) - 4
+	if int(order.Uint16(b[10:])) != len(b) || !zero(b[12:16]) ||
+		!zero(b[reserved:checksum]) || crc32.Checksum(b[:checksum], table) != order.Uint32(b[checksum:]) {
 		return f, bad("frontier checksum or fields")
 	}
 	copy(f.UUID[:], b[16:32])
@@ -330,6 +392,17 @@ func DecodeFrontier(b []byte) (Frontier, error) {
 		r.MaxKeyBytes == 0 || r.MaxKeyBytes > math.MaxInt64-RecordHeaderBytes) {
 		return Frontier{}, bad("frontier recovery limits")
 	}
+	if version != 0 {
+		r := PublicationReserve{
+			DataEnd: int64(order.Uint64(b[120:])), BatchBytes: order.Uint32(b[128:]), Remaining: order.Uint32(b[132:]),
+			BatchRecords: order.Uint32(b[136:]),
+		}
+		if !f.Recovery.Enabled() || r.DataEnd < f.ActiveCommittedEndOffset ||
+			r.DataEnd%ReservedDataBlockBytes != 0 || !r.ValidBatchLimits() || version == 2 && r.BatchRecords == 0 {
+			return Frontier{}, bad("frontier publication reserve")
+		}
+		f.Reserve = r
+	}
 	return f, nil
 }
 
@@ -340,8 +413,16 @@ type CatalogEntry struct {
 	ID                          uint64
 	Bytes                       int64
 	Kind                        uint32
+	PhysicalBlocks              uint32 // Exact length in 4 KiB blocks, or zero when physical and selected lengths agree.
 	FirstSequence, LastSequence uint64
 	DataFileDigest              [sha256.Size]byte
+}
+
+func (f CatalogEntry) PhysicalBytes() int64 {
+	if f.PhysicalBlocks != 0 {
+		return int64(f.PhysicalBlocks) * ReservedDataBlockBytes
+	}
+	return f.Bytes
 }
 
 // HasPhysicalFile reports whether this catalog entry names a DATA file.
@@ -462,7 +543,8 @@ func encodeCatalogPayload(c Catalog) []byte {
 func putCatalogEntry(b []byte, f CatalogEntry) {
 	order.PutUint64(b, f.ID)
 	order.PutUint64(b[8:], uint64(f.Bytes))
-	order.PutUint64(b[16:], uint64(f.Kind))
+	order.PutUint32(b[16:], f.Kind)
+	order.PutUint32(b[20:], f.PhysicalBlocks)
 	order.PutUint64(b[24:], f.FirstSequence)
 	order.PutUint64(b[32:], f.LastSequence)
 	copy(b[40:72], f.DataFileDigest[:])
@@ -528,12 +610,13 @@ func decodeCatalogPayload(p []byte) (Catalog, error) {
 	}
 	c.Entries = make([]CatalogEntry, 0, len(entries)/catalogEntryBytes)
 	for q := entries; len(q) != 0; q = q[catalogEntryBytes:] {
-		id, n, kind := order.Uint64(q), order.Uint64(q[8:]), order.Uint64(q[16:])
+		id, n, kind := order.Uint64(q), order.Uint64(q[8:]), order.Uint32(q[16:])
 		first, last := order.Uint64(q[24:]), order.Uint64(q[32:])
 		if kind != SnapshotKind && kind != RawLogKind && kind != CleanedLogKind || n > math.MaxInt64 {
 			return c, bad("catalog entry kind or size")
 		}
-		c.Entries = append(c.Entries, CatalogEntry{ID: id, Bytes: int64(n), Kind: uint32(kind), FirstSequence: first, LastSequence: last, DataFileDigest: [32]byte(q[40:72])})
+		c.Entries = append(c.Entries, CatalogEntry{ID: id, Bytes: int64(n), Kind: kind, PhysicalBlocks: order.Uint32(q[20:]),
+			FirstSequence: first, LastSequence: last, DataFileDigest: [32]byte(q[40:72])})
 	}
 	return c, nil
 }
@@ -544,6 +627,9 @@ func ValidateCatalog(c Catalog) error {
 	seen := map[uint64]bool{c.ActiveID: true, c.Index.ID: true}
 	previous := c.CheckpointCutoffSequence
 	for _, entry := range c.Entries {
+		if entry.PhysicalBlocks != 0 && (entry.Kind != RawLogKind || entry.PhysicalBytes() <= entry.Bytes) {
+			return bad("catalog padded log length or kind")
+		}
 		if entry.ID == 0 {
 			if entry.Kind != CleanedLogKind || entry.Bytes != 0 || entry.DataFileDigest != [32]byte{} {
 				return bad("empty cleaned interval")

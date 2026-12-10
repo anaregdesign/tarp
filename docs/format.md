@@ -26,6 +26,8 @@ INDEX-<32 lowercase UUID hex>-<16 lowercase nonzero ID hex>
 .tarp-current-<32 lowercase UUID hex>-<random>.tmp
 .tarp-work/
 .tarp-recovery (optional)
+.tarp-reserved-current (optional)
+.tarp-reserved-work (optional)
 ```
 
 DATA segment, MANIFEST and INDEX file IDs share one allocation space and do not wrap. Recognized names are inspected
@@ -39,6 +41,11 @@ The optional `.tarp-recovery` is a preprovisioned, fixed-length scratch file for
 It has no encoded format or authoritative contents, is never retired as
 garbage, and is not included in backups. The authoritative enrollment and
 its bounds reside in `CURRENT`, independently of the presence of the arena.
+The `.tarp-reserved-*` files are preprovisioned for
+[capacity-protected replacement batches](durability.md#capacity-protected-replacement-batches-on-ext4).
+They are not backup objects. `.tarp-reserved-work` has no authoritative
+contents. The unselected `.tarp-reserved-current` is scratch, not a fallback
+selector, and may contain a partial write or the previous frontier.
 
 ## DATA segment header: 64 bytes
 
@@ -145,7 +152,32 @@ implicitly select a physical reservation.
 
 Existing selected sealed segment lengths must match exactly. Active physical
 length must be at least its committed end; only a suffix strictly beyond that
-end is discardable after validation and compatible-options checks.
+end is discardable after validation and compatible-options checks, and only
+when no publication reserve is selected.
+
+### Reserved publication frontier: exactly 144 bytes
+
+With a publication reserve, the prefix through byte 119 uses the same fields
+as above, except that bytes [8,10) hold version 1 (existing-key replacements)
+or 2 (mixed Put/Delete), and [10,12) hold length 144. The Full recovery limits
+must be present. The suffix is:
+
+| Offset | Bytes | Field |
+| ---: | ---: | --- |
+| 120 | 8 | Initialized active physical end (exclusive, 4 KiB aligned) |
+| 128 | 4 | Maximum combined encoded DATA bytes per reserved batch (at least 98 in v1, 49 in v2) |
+| 132 | 4 | Remaining reserved batches, including zero when exhausted |
+| 136 | 4 | Zero in v1; maximum input records per batch (1–65,535) in v2 |
+| 140 | 4 | CRC32C of bytes [0,140) |
+
+The active physical length must match the initialized end exactly. The
+selected cut leaves byte headroom for the recorded maximum times the remaining
+count, two user sequences per remaining batch in v1 (the recorded input
+limit in v2) within the Full limit, and one generation per remaining batch.
+Ordinary appends and allowed layout publications preserve those bounds and
+the variant. Nonempty reserved publications advance the committed end, user
+sequence and generation and decrement the count in one selection. An ordinary
+portable backup emits the 128-byte variant with both enrollments cleared.
 
 ## Shared catalog/backup envelope: 32 bytes
 
@@ -168,13 +200,14 @@ catalog payload with the replacement header and zero or one inserted entry.
 A rotation appends the sealed active segment. Cleaning replaces or removes
 one consecutive range. An INDEX-only publication changes the header.
 
-A `TARPMNSA` object uses the same payload framing for a staged append.
-Its splice position is the end of the preceding catalog and its removal
-count is zero. It can append up to 1,024 sealed raw log segments. The
-nonempty former active segment, when present, is first. A header-only
-former active segment is omitted. Inserted DATA IDs increase up to the
-new active ID, which identifies the last file of the staged commit.
-The cutoff, pruning boundary and INDEX descriptor are preserved.
+A `TARPMNSA` object uses the same payload framing for a staged append or
+ordinary rotation with a publication reserve. Its splice position is the
+end of the preceding catalog and its removal count is zero. It can append
+up to 1,024 sealed raw log segments. The nonempty former active segment,
+when present, is first. A header-only former active segment is omitted.
+Inserted DATA IDs increase up to the new active ID, which identifies the
+last DATA file of the append. The cutoff, pruning boundary and INDEX
+descriptor are preserved.
 
 `CURRENT` authenticates the newest object. Recovery follows the authenticated
 predecessors back to a base, then applies edits from oldest to newest before
@@ -203,11 +236,25 @@ All 96 descriptor bytes are zero when no index checkpoint is selected. A present
 descriptor has a nonzero ID distinct from the active DATA, every sealed DATA
 and the selected MANIFEST. Recovery reserves this ID even if INDEX is missing.
 
-Exactly the declared number of 72-byte catalog entries follow. The first 40
-bytes hold five consecutive u64 fields giving the file ID, exact length, kind,
-first sequence and last sequence. The final 32 bytes hold SHA-256 of the
-complete sealed DATA, including the segment header. Physical entries require a
-nonzero digest. Empty cleaned intervals have a zero digest.
+Exactly the declared number of 72-byte catalog entries follow:
+
+| Entry offset | Bytes | Field |
+| ---: | ---: | --- |
+| 0 | 8 | DATA file ID |
+| 8 | 8 | Selected DATA length |
+| 16 | 4 | DATA kind |
+| 20 | 4 | Exact physical length in 4 KiB blocks, or zero when equal to selected length |
+| 24 | 8 | First user sequence |
+| 32 | 8 | Last user sequence |
+| 40 | 32 | SHA-256 of the selected DATA prefix, including the segment header |
+
+Only a sealed raw log selected by a reserved publication frontier may have
+a larger physical length. A log append that replaces the active records
+the former active log's initialized extent without truncating it. Recovery
+requires exactly that physical length, checks the digest and records through
+the selected length, and ignores the suffix. A portable backup copies only
+the selected prefix and writes zero in the physical length field. Physical
+entries require a nonzero digest. Empty cleaned intervals have a zero digest.
 
 The layout fingerprint is SHA-256 of these concatenated bytes, in order:
 

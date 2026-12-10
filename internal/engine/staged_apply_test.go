@@ -309,7 +309,7 @@ func TestStagedDataLeaseKeepsUnresolvedChargeThroughRecovery(t *testing.T) {
 			if err := db.Close(); err != nil && tc.outcome != Unknown {
 				t.Fatalf("close: %v", err)
 			}
-			reopened, err := openDB(t.Context(), dir, options, true, nil, parkedMaintenance())
+			reopened, err := openDB(t.Context(), dir, options, true, false, nil, parkedMaintenance())
 			if err != nil {
 				t.Fatal(err)
 			}

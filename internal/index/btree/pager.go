@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/anaregdesign/tarp/internal/format"
 	"github.com/anaregdesign/tarp/internal/index"
 	"github.com/anaregdesign/tarp/internal/platform"
 )
@@ -18,6 +19,71 @@ import (
 const MinBudget int64 = 256 << 10
 const DefaultBudget int64 = 8 << 20
 const pageCharge = pageSize + 192
+
+// After bulk replay, an existing-key overwrite copies at most one path
+// without splitting or copying overflow keys. Allow rounding at the pager
+// boundary and one unit each for the two transaction ID logs.
+const ReservedOverwriteScratchBytes = ((format.ReservedBatchMaxRecords*maxDepth*pageSize+platform.RecoveryArenaUnit-1)/platform.RecoveryArenaUnit + 3) * platform.RecoveryArenaUnit
+
+// ReservedMixedScratchBytes bounds the extra workspace after a fresh packed
+// Full replay. edits includes every allotted batch, even a final failed edit.
+// It does not take credit for freeing pages or closing pinned roots.
+func ReservedMixedScratchBytes(maxSequence, maxKey int64, edits uint64) (int64, bool) {
+	if maxSequence <= 0 || maxKey <= 0 || edits > uint64(maxSequence) {
+		return 0, false
+	}
+	const unit = platform.RecoveryArenaUnit
+	if edits == 0 {
+		return unit, true
+	}
+	const cellKey = max(maxInline, inlinePrefixBytes+16)
+	const leafCells = (pageSize - header - maxInline) / (3 + cellKey + addressSize)
+	const branchCells = (pageSize - header - maxInline) / (3 + cellKey + 8)
+	const fanout = branchCells + 1
+	var packedDepth uint64 = 1
+	for nodes := (maxSequence-1)/leafCells + 1; nodes > 1; nodes = (nodes-1)/fanout + 1 {
+		packedDepth++
+	}
+	// A split can add a level immediately. To exceed each new maximum, the
+	// root starts with one separator and needs at least branchCells more.
+	// An edit propagates at most one separator to the root; replacing a
+	// collapsed root at that same height also starts with one separator.
+	depth := func(before uint64) uint64 {
+		if before == 0 {
+			return packedDepth
+		}
+		return packedDepth + 1 + (before-1)/branchCells
+	}
+	if depth(edits) > maxDepth {
+		return 0, false
+	}
+	var levels int64
+	for i := uint64(0); i < edits; i++ {
+		levels += int64(depth(i))
+	}
+	n := int64(edits) // The height check also bounds this loop and these products.
+	bulk, ok := BulkScratchBytes(maxSequence, maxKey)
+	if !ok {
+		return 0, false
+	}
+	// At each visited level, budget a merge output and both split outputs,
+	// plus a new root per edit. Retirement may log the prior node, both
+	// merged children and collapsed root levels. Each visited node may also
+	// retire a key chain. Inserts and leaf splits can create one chain each.
+	const newPageBytes = pageSize + 2*8 // pager, allocation log and free stack
+	const retiredIDBytes = 8 + 16       // old-ID log and pinned retirement queue
+	bytes := (3*levels+n)*newPageBytes + (4*levels+n)*retiredIDBytes + bulk/pageSize*8
+	if maxKey > maxInline {
+		overflow := (maxKey-inlinePrefixBytes-1)/(pageSize-header) + 1
+		perOverflow := 2*n*newPageBytes + (levels+n)*retiredIDBytes
+		if overflow > (math.MaxInt64-6*unit-bytes)/perOverflow {
+			return 0, false
+		}
+		bytes += overflow * perOverflow
+	}
+	// Independently rounded pager growth, free stack, two ID logs and queue.
+	return ((bytes-1)/unit + 1 + 5) * unit, true
+}
 
 // countedFile measures logical file lengths (including holes), rather than
 // inferring host-device writes from a scratch file's apparent size.

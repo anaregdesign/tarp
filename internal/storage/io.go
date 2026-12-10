@@ -84,6 +84,10 @@ func (i *IO) SyncDir(dir, point string) error {
 }
 
 func OpenRegular(name string) (*os.File, error) {
+	return openRegular(name, os.O_RDONLY)
+}
+
+func openRegular(name string, flags int) (*os.File, error) {
 	st, err := os.Lstat(name)
 	if err != nil {
 		return nil, err
@@ -91,7 +95,7 @@ func OpenRegular(name string) (*os.File, error) {
 	if !st.Mode().IsRegular() {
 		return nil, fmt.Errorf("%w: not a regular file: %s", ErrCorrupt, filepath.Base(name))
 	}
-	return os.Open(name)
+	return os.OpenFile(name, flags, 0)
 }
 
 func ReadRegular(name string) ([]byte, error) {
