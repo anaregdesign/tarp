@@ -327,7 +327,7 @@ unused bytes or sequences from consumed batches, but cannot reduce the
 remaining allowance or rotate the active DATA. Ordinary runtime index
 mutations are not capacity-protected and can require reopen.
 
-`ApplyStaged` (including with leases) and `CompactByKey` may change the
+`ApplyStaged` (including with leases) and `Compact` with `WithKeyOrder()` may change the
 layout with ordinary capacity, without spending a slot. A layout change
 holds both cuts until one selector exchange selects the new MANIFEST and
 active extent. A new active extent is initialized through its committed end
@@ -339,7 +339,7 @@ without truncating it. Its surplus physical bytes are not selected DATA
 and remain allocated until the file retires. A padded sealed log does not
 support parity reconstruction.
 
-`CompactByKey` can reuse a header-only active extent. Otherwise it copies
+An ordered checkpoint can reuse a header-only active extent. Otherwise it copies
 the captured prefix and selects a new header-only active with the checkpoint,
 without a separate rotation. If another write changes the captured frontier
 before selection, the checkpoint refuses `NotApplied`. Old DATA stays

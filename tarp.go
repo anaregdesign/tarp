@@ -286,7 +286,9 @@ type CompactOption struct {
 }
 
 // WithKeyOrder writes the retained snapshot records in encoded-key order.
-// Concurrent writes after the checkpoint cutoff form the next log suffix.
+// Without a publication reserve, concurrent writes after the checkpoint
+// cutoff form the next log suffix. With a reserve, the ordered checkpoint
+// refuses if a concurrent write changes the captured frontier.
 // On the same handle, later ordered calls reuse unchanged snapshot segments.
 // A healthy ordered checkpoint with no later writes or pending cleanup is a no-op.
 func WithKeyOrder() CompactOption {
