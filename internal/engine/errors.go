@@ -81,20 +81,17 @@ func (e *OpError) Is(target error) bool {
 		target == ErrNoSpace && (errors.Is(e.Err, syscall.ENOSPC) || errors.Is(e.Err, syscall.EDQUOT))
 }
 
-// SizeError reports admission costs. Overflow means costs exceed uint64.
+// SizeError reports encoded record size admission costs. Overflow means costs exceed uint64.
 type SizeError struct {
-	KeyBytes, ValueBytes, RecordBytes, ValueCacheChargeBytes uint64
-	Overflow                                                 bool
+	KeyBytes, ValueBytes, RecordBytes uint64
+	Overflow                          bool
 	// MaxRecordBytes limits RecordBytes, including the encoded header.
 	MaxRecordBytes int64
-	// ValueCacheBudgetBytes limits ValueCacheChargeBytes, including logical value cache metadata.
-	ValueCacheBudgetBytes int64
 }
 
 func (e *SizeError) Error() string {
-	return fmt.Sprintf("%v: key=%d bytes, value=%d bytes, record=%d bytes (max %d), value cache charge=%d bytes (budget %d), overflow=%t",
-		ErrTooLarge, e.KeyBytes, e.ValueBytes, e.RecordBytes, e.MaxRecordBytes,
-		e.ValueCacheChargeBytes, e.ValueCacheBudgetBytes, e.Overflow)
+	return fmt.Sprintf("%v: key=%d bytes, value=%d bytes, record=%d bytes (max %d), overflow=%t",
+		ErrTooLarge, e.KeyBytes, e.ValueBytes, e.RecordBytes, e.MaxRecordBytes, e.Overflow)
 }
 
 func (e *SizeError) Unwrap() error { return ErrTooLarge }
@@ -158,12 +155,12 @@ func (e *BatchLimitError) Unwrap() error {
 
 // CompatibilityError reports minima derived from the validated existing image.
 type CompatibilityError struct {
-	RequiredValueCacheBudgetBytes, RequiredMaxRecordBytes int64
+	RequiredMaxRecordBytes int64
 }
 
 func (e *CompatibilityError) Error() string {
-	return fmt.Sprintf("%v: require value cache budget >= %d bytes, max record size >= %d bytes",
-		ErrIncompatibleOptions, e.RequiredValueCacheBudgetBytes, e.RequiredMaxRecordBytes)
+	return fmt.Sprintf("%v: require max record size >= %d bytes",
+		ErrIncompatibleOptions, e.RequiredMaxRecordBytes)
 }
 
 func (e *CompatibilityError) Unwrap() error { return ErrIncompatibleOptions }

@@ -20,6 +20,10 @@ type memoryCheckpointRemap struct {
 }
 
 func openIndex(store *storage.Store, mode IndexMode, budget int64) (index.Backend, error) {
+	return openForegroundIndex(store, mode, budget, nil)
+}
+
+func openForegroundIndex(store *storage.Store, mode IndexMode, budget int64, pool *CachePool) (index.Backend, error) {
 	if mode == IndexMemory {
 		return memory.New(), nil
 	}
@@ -27,7 +31,17 @@ func openIndex(store *storage.Store, mode IndexMode, budget int64) (index.Backen
 	if err != nil {
 		return nil, err
 	}
-	return btree.NewIn(dir, budget)
+	pageSpace, err := pool.openPageSpace()
+	if err != nil {
+		return nil, err
+	}
+	return btree.NewInWithPool(dir, budget, pageSpace)
+}
+
+func (db *DB) purgeCleanIndexPages() {
+	if purger, ok := db.keys.(index.CleanCachePurger); ok {
+		purger.PurgeCleanPages()
+	}
 }
 
 // Reserve one quarter for backup and another for compaction so that both can

@@ -8,13 +8,16 @@ import (
 )
 
 // MetadataBytes is a logical policy charge, not the allocator's actual cost.
-const MetadataBytes = entrysize.CacheMetadataBytes
+const (
+	MetadataBytes = entrysize.CacheMetadataBytes
+	PageBytes     = 8192
+	PageCharge    = PageBytes + 192
+)
 
 type entry struct {
 	key        string
 	value      []byte
 	prev, next *entry
-	lastBatch  uint64
 }
 
 // Cache requires external serialization. Stored bytes must remain immutable.
@@ -23,7 +26,6 @@ type Cache struct {
 	head, tail  *entry
 	used, limit int64
 	evictions   uint64
-	batch       uint64
 }
 
 func New(limit int64) *Cache {
@@ -40,15 +42,8 @@ func (c *Cache) Clear() {
 	*c = Cache{items: make(map[string]*entry), limit: c.limit, evictions: c.evictions}
 }
 
-// BeginBatch starts a group of peeks under the caller's lock.
-func (c *Cache) BeginBatch() {
-	c.batch++
-	if c.batch == 0 {
-		for _, e := range c.items {
-			e.lastBatch = 0
-		}
-		c.batch = 1
-	}
+func (c *Cache) Close() {
+	c.Clear()
 }
 
 // Peek returns immutable cached bytes without changing recency.
@@ -58,20 +53,6 @@ func (c *Cache) Peek(key []byte) ([]byte, bool) {
 		return nil, false
 	}
 	return e.value, true
-}
-
-// PeekBatch returns the immutable value, its presence, and whether this key
-// already occurred in this batch. Peeking preserves recency.
-func (c *Cache) PeekBatch(key []byte) (value []byte, found, duplicate bool) {
-	e, ok := c.items[string(key)]
-	if !ok {
-		return nil, false, false
-	}
-	if e.lastBatch == c.batch {
-		return e.value, true, true
-	}
-	e.lastBatch = c.batch
-	return e.value, true, false
 }
 
 func (c *Cache) Get(key []byte) ([]byte, bool) {
@@ -86,12 +67,20 @@ func (c *Cache) Get(key []byte) ([]byte, bool) {
 	return e.value, true
 }
 
-// Put takes ownership of immutable bytes. The caller must preflight the charge.
+// Put takes ownership of immutable bytes when their logical charge fits within
+// the cache budget. Oversized entries invalidate any prior cached value for key
+// and bypass cache insertion.
 func (c *Cache) Put(key string, value []byte) {
-	charge := entrysize.CacheCharge(int64(len(key)), int64(len(value)))
-	if charge > c.limit {
-		panic("cache: unvalidated admission")
+	if !entrysize.Representable(uint64(len(key)), uint64(len(value))) {
+		c.Delete(key)
+		return
 	}
+	uCharge := entrysize.CacheCharge(uint64(len(key)), uint64(len(value)))
+	if c.limit <= 0 || uCharge > uint64(c.limit) {
+		c.Delete(key)
+		return
+	}
+	charge := int64(uCharge)
 	e := c.items[key]
 	if e != nil {
 		c.remove(e)

@@ -6,12 +6,16 @@
 // # Opening a database and choosing codecs
 //
 // Use [Open] with Options{} to create or reopen a database with the defaults.
+// Use [CreateSorted] or [CreateSortedTyped] to create and open a new B+tree
+// database from a single-pass stream of strictly increasing encoded keys.
 // Use [OpenContext] to bound startup recovery or [OpenExisting] when a missing
 // database should fail startup. Use [OpenEnrolledFull] to require an already
 // selected Full recovery enrollment without publishing one. The owner calls
 // [DB.Close] to release the directory. The default index is a paged B+tree with
-// a 128 MiB working-memory budget. [IndexMemory] keeps all key locations in an in-memory hash index.
-// Both modes use the value cache.
+// a 128 MiB working-memory budget (or 8 MiB for DB-local dirty write-back when
+// sharing a [CachePool]). [IndexMemory] keeps all key locations in an in-memory hash index.
+// Pass [NewCachePool] in [Options.CachePool] to share clean cached values and
+// clean B+tree pages across multiple DB handles in one process.
 //
 // The byte API accepts nonempty keys and arbitrary values, including empty
 // values. Callers own the returned slices and keep input slices stable until

@@ -21,10 +21,14 @@ func (o Options) fastCheckpointImporter() storage.FastIndexImporter {
 		if err != nil {
 			return nil, err
 		}
-		if layer != nil {
-			return btree.OpenOverlay(ctx, source, closer, *layer, dir, o.BTreeMemoryBudgetBytes/2)
+		pageSpace, err := o.CachePool.openPageSpace()
+		if err != nil {
+			return nil, err
 		}
-		return btree.OpenPacked(ctx, source, closer, size, dir, o.BTreeMemoryBudgetBytes/2)
+		if layer != nil {
+			return btree.OpenOverlayWithPool(ctx, source, closer, *layer, dir, o.BTreeMemoryBudgetBytes/2, pageSpace)
+		}
+		return btree.OpenPackedWithPool(ctx, source, closer, size, dir, o.BTreeMemoryBudgetBytes/2, pageSpace)
 	}
 }
 
@@ -38,6 +42,7 @@ func (o Options) importCheckpoint(ctx context.Context, s *storage.Store, src io.
 	budget := o.BTreeMemoryBudgetBytes / 2
 	var mem index.Backend
 	var build index.InitialBuild
+	var pool *CachePool
 	if o.IndexMode == IndexMemory {
 		budget = defaultBTreeMemoryBudgetBytes / 4
 		mem = memory.New()
@@ -52,8 +57,18 @@ func (o Options) importCheckpoint(ctx context.Context, s *storage.Store, src io.
 			}
 			return build.Put(key, a)
 		}
+	} else {
+		pool = o.CachePool
 	}
-	tree, err := btree.ImportPacked(ctx, src, size, dir, budget, visit)
+	pageSpace, err := pool.openPageSpace()
+	if err != nil {
+		if build != nil {
+			build.Abort()
+			err = errors.Join(err, mem.Close())
+		}
+		return nil, err
+	}
+	tree, err := btree.ImportPackedWithPool(ctx, src, size, dir, budget, pageSpace, visit)
 	if storage.IsIndexCheckpointUnusable(err, btree.ErrInvalidPacked) {
 		err = storage.ErrIndexCheckpointUnusable
 	}

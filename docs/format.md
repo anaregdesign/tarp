@@ -183,7 +183,7 @@ portable backup emits the 128-byte variant with both enrollments cleared.
 
 | Offset | Bytes | Field |
 | ---: | ---: | --- |
-| 0 | 8 | `TARPMNFT`, `TARPMNED`, `TARPMNSA`, or `TARPBKUP` |
+| 0 | 8 | `TARPMNFT`, `TARPMNED`, `TARPMNSA`, or `TARPBKP2` |
 | 8 | 2 | Reserved |
 | 10 | 2 | Reserved |
 | 12 | 8 | Payload length, exactly file size minus 32 |
@@ -302,9 +302,8 @@ Reopen, streamed backup and full DATA checkpoint replay apply the same rules.
 
 ## BACKUP payload
 
-The 56-byte prefix contains UUID[16], last user sequence u64, full DATA
-checkpoint cutoff sequence u64, advisory source
-value-cache budget u64, advisory source maximum record bytes u64, and file count u64. Each variable
+The 48-byte prefix contains UUID[16], last user sequence u64, full DATA
+checkpoint cutoff sequence u64, advisory source maximum record bytes u64, and file count u64. Each variable
 entry is name length u16, ASCII name bytes, exact file length u64, SHA-256[32].
 Names are 1..96 bytes and must be generated CURRENT/DATA/MANIFEST names for the
 same UUID. Reject duplicates, unsafe/missing/extra/nonregular objects, trailing

@@ -94,12 +94,12 @@ func TestWriteBatchSizerUsesEffectiveLimits(t *testing.T) {
 
 	smallCache := openPublicDB(t, t.TempDir(), tarp.Options{ValueCacheBudgetBytes: 140, MaxRecordBytes: 128})
 	plan = smallCache.WriteBatchSizer()
-	if err := plan.Add(1, 12); !errors.As(err, &limit) || limit.Kind != tarp.BatchEntrySizeLimit || limit.Entry.ValueCacheChargeBytes != 141 {
-		t.Fatalf("value cache limit: %v", err)
+	if err := plan.Add(1, 80); !errors.As(err, &limit) || limit.Kind != tarp.BatchEntrySizeLimit || limit.Entry.RecordBytes != 129 {
+		t.Fatalf("record size limit: %v", err)
 	}
 	if allocs := testing.AllocsPerRun(10, func() {
 		s := smallCache.WriteBatchSizer()
-		if err := s.Add(1, 11); err != nil {
+		if err := s.Add(1, 12); err != nil {
 			t.Fatal(err)
 		}
 	}); allocs != 0 {

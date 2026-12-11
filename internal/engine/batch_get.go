@@ -92,16 +92,24 @@ type batchRead struct {
 // peekBatch only borrows immutable values. It does not change LRU order or
 // user-visible counters, so a rejected or retried capture remains invisible.
 func (db *DB) peekBatch(keys [][]byte, results []BatchResult, stopOnMiss bool) (hits, uncached int) {
-	db.cache.BeginBatch()
+	var seen batchKeySet
 	for i, key := range keys {
-		value, found, duplicate := db.cache.PeekBatch(key)
+		source := seen.source(keys, i, len(keys))
+		if source != i {
+			results[i] = results[source]
+			if !results[i].Found {
+				uncached++
+			}
+			continue
+		}
+		value, found := db.cache.Peek(key)
 		results[i] = BatchResult{Value: value, Found: found}
 		if !found {
 			uncached++
 			if stopOnMiss {
 				return hits, uncached
 			}
-		} else if !duplicate {
+		} else {
 			hits++
 		}
 	}
@@ -114,6 +122,7 @@ func (db *DB) batchCounts(hits, misses, absent, duplicate int) {
 	add(&db.stats.ValueCache.Misses, misses)
 	add(&db.stats.MissingKeyLookups, absent)
 	add(&db.stats.BatchGetDuplicateInputs, duplicate)
+	db.cache.RecordBatchLookups(hits, misses)
 }
 
 func checkBatchGetValueBytes(count int, limit, maximum int64, size func(int) int64) error {

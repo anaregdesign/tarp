@@ -171,51 +171,39 @@ func TestLiveReadsReportCorruptRecordLocation(t *testing.T) {
 }
 
 func TestPublicDBReportsSizeAndReopenLimits(t *testing.T) {
-	// A one-byte key and a three-byte value occupy a 52-byte record
-	// and have a 132-byte logical cache charge.
-	for _, tc := range []struct {
-		name          string
-		cache, record int64
-	}{
-		{"cache", 132, 64},
-		{"record", 256, 52},
-		{"both", 132, 52},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			dir := t.TempDir()
-			opts := tarp.Options{ValueCacheBudgetBytes: tc.cache, MaxRecordBytes: tc.record}
-			db := openPublicDB(t, dir, opts)
-			key := []byte("k")
-			if err := db.Put(key, []byte("old")); err != nil {
-				t.Fatal(err)
-			}
-			err := db.Put(key, []byte("over"))
-			var size *tarp.SizeError
-			if !errors.Is(err, tarp.ErrTooLarge) || !errors.As(err, &size) {
-				t.Fatalf("oversized Put = %v", err)
-			}
-			if size.KeyBytes != 1 || size.ValueBytes != 4 || size.RecordBytes != 53 || size.ValueCacheChargeBytes != 133 ||
-				size.ValueCacheBudgetBytes != tc.cache || size.MaxRecordBytes != tc.record || size.Overflow {
-				t.Fatalf("incorrect admission costs or limits: %+v", size)
-			}
-			if err := db.Close(); err != nil {
-				t.Fatal(err)
-			}
-			opts.ValueCacheBudgetBytes--
-			opts.MaxRecordBytes--
-			failed, err := tarp.Open(dir, opts)
-			var required *tarp.CompatibilityError
-			if failed != nil || !errors.Is(err, tarp.ErrIncompatibleOptions) || !errors.As(err, &required) {
-				t.Fatalf("Open with smaller limits = %v, %v", failed, err)
-			}
-			if required.RequiredValueCacheBudgetBytes != 132 || required.RequiredMaxRecordBytes != 52 {
-				t.Fatalf("wrong reopen minima: %+v", required)
-			}
-			exact := tarp.Options{ValueCacheBudgetBytes: required.RequiredValueCacheBudgetBytes, MaxRecordBytes: required.RequiredMaxRecordBytes}
-			if value, err := openPublicDB(t, dir, exact).Get(key); string(value) != "old" || err != nil {
-				t.Fatalf("Get after reopen at reported minima = %q, %v", value, err)
-			}
-		})
+	// A one-byte key and a three-byte value occupy a 52-byte record.
+	dir := t.TempDir()
+	opts := tarp.Options{ValueCacheBudgetBytes: 132, MaxRecordBytes: 52}
+	db := openPublicDB(t, dir, opts)
+	key := []byte("k")
+	if err := db.Put(key, []byte("old")); err != nil {
+		t.Fatal(err)
+	}
+	err := db.Put(key, []byte("over"))
+	var size *tarp.SizeError
+	if !errors.Is(err, tarp.ErrTooLarge) || !errors.As(err, &size) {
+		t.Fatalf("oversized Put = %v", err)
+	}
+	if size.KeyBytes != 1 || size.ValueBytes != 4 || size.RecordBytes != 53 ||
+		size.MaxRecordBytes != 52 || size.Overflow {
+		t.Fatalf("incorrect admission costs or limits: %+v", size)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	opts.MaxRecordBytes--
+	failed, err := tarp.Open(dir, opts)
+	var required *tarp.CompatibilityError
+	if failed != nil || !errors.Is(err, tarp.ErrIncompatibleOptions) || !errors.As(err, &required) {
+		t.Fatalf("Open with smaller limits = %v, %v", failed, err)
+	}
+	if required.RequiredMaxRecordBytes != 52 {
+		t.Fatalf("wrong reopen minima: %+v", required)
+	}
+	exact := tarp.Options{ValueCacheBudgetBytes: 129, MaxRecordBytes: required.RequiredMaxRecordBytes}
+	reopened := openPublicDB(t, dir, exact)
+	if value, err := reopened.Get(key); string(value) != "old" || err != nil {
+		t.Fatalf("Get after reopen at reported minima = %q, %v", value, err)
 	}
 }
 
@@ -263,7 +251,7 @@ func TestBatchLimitsReportOriginalInputAndPreserveSizeCause(t *testing.T) {
 			var entry *tarp.SizeError
 			if tc.kind == tarp.BatchEntrySizeLimit {
 				if !errors.As(err, &entry) || entry != limit.Entry || entry.KeyBytes != 1 || entry.ValueBytes != 4 ||
-					entry.RecordBytes != 53 || entry.ValueCacheChargeBytes != 133 || entry.MaxRecordBytes != 52 || entry.ValueCacheBudgetBytes != 132 {
+					entry.RecordBytes != 53 || entry.MaxRecordBytes != 52 {
 					t.Fatalf("lost entry size details: %+v", entry)
 				}
 			} else if errors.As(err, &entry) || limit.Entry != nil {

@@ -71,24 +71,22 @@ func TestAdmissionCacheAndRecoveryUseSameEntrySizes(t *testing.T) {
 		t.Fatalf("record bytes = %d, cache bytes = %d", stats.LiveRecordBytes, stats.ValueCache.UsedBytes)
 	}
 	var size *SizeError
-	if err := db.Put([]byte("ab"), []byte("xx")); !errors.As(err, &size) || size.RecordBytes != 52 || size.ValueCacheChargeBytes != 132 {
+	if err := db.Put([]byte("ab"), []byte("xx")); !errors.As(err, &size) || size.RecordBytes != 52 {
 		t.Fatalf("size error = %+v, err = %v", size, err)
 	}
 	dir := db.store.Dir
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
 	}
-	for _, smaller := range []Options{{MaxRecordBytes: 50, ValueCacheBudgetBytes: 131}, {MaxRecordBytes: 51, ValueCacheBudgetBytes: 130}} {
-		var required *CompatibilityError
-		opened, err := Open(dir, smaller)
-		if opened != nil {
-			opened.Close()
-		}
-		if !errors.As(err, &required) || required.RequiredMaxRecordBytes != 51 || required.RequiredValueCacheBudgetBytes != 131 {
-			t.Fatalf("reopen with %+v: required = %+v, err = %v", smaller, required, err)
-		}
+	var required *CompatibilityError
+	opened, err := Open(dir, Options{MaxRecordBytes: 50, ValueCacheBudgetBytes: 131})
+	if opened != nil {
+		opened.Close()
 	}
-	reopened, err := Open(dir, opts)
+	if !errors.As(err, &required) || required.RequiredMaxRecordBytes != 51 {
+		t.Fatalf("reopen with smaller MaxRecordBytes: required = %+v, err = %v", required, err)
+	}
+	reopened, err := Open(dir, Options{MaxRecordBytes: 51, ValueCacheBudgetBytes: 129})
 	if err != nil {
 		t.Fatal(err)
 	}

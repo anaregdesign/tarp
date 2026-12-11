@@ -13,7 +13,7 @@ import (
 
 func TestCatalogRotationEditsSurviveReopenAndRebase(t *testing.T) {
 	dir := t.TempDir()
-	cfg := Config{Handles: 1, ValueCacheBudgetBytes: 1 << 20, MaxRecordBytes: 1 << 20, TargetSegmentBytes: 1 << 20}
+	cfg := Config{Handles: 1, MaxRecordBytes: 1 << 20, TargetSegmentBytes: 1 << 20}
 	s, err := openTestStore(t, dir, cfg, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -80,7 +80,7 @@ func TestCatalogRotationEditsSurviveReopenAndRebase(t *testing.T) {
 
 func TestCatalogRejectsCorruptSelectedPredecessor(t *testing.T) {
 	dir := t.TempDir()
-	cfg := Config{Handles: 1, ValueCacheBudgetBytes: 1 << 20, MaxRecordBytes: 1 << 20, TargetSegmentBytes: 1 << 20}
+	cfg := Config{Handles: 1, MaxRecordBytes: 1 << 20, TargetSegmentBytes: 1 << 20}
 	s, err := openTestStore(t, dir, cfg, nil)
 	if err != nil {
 		t.Fatal(err)

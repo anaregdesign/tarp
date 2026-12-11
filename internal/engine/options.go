@@ -17,7 +17,10 @@ const (
 	IndexMemory
 )
 
-const defaultBTreeMemoryBudgetBytes = 128 << 20
+const (
+	defaultBTreeMemoryBudgetBytes       = 128 << 20
+	defaultPooledBTreeMemoryBudgetBytes = 8 << 20
+)
 
 // OpenValidation selects when DATA records covered by an index checkpoint are checked.
 type OpenValidation uint8
@@ -27,8 +30,8 @@ const (
 	Indexed
 )
 
-// Options uses zero for each default, never to disable caching or syncing.
-// Bounds apply to encoded records and logically charged value cache entries.
+// Options uses zero for each default, never to disable syncing.
+// MaxRecordBytes bounds encoded records; value-cache budgets bound cached entries.
 type Options struct {
 	IndexMode              IndexMode
 	OpenValidation         OpenValidation
@@ -48,35 +51,39 @@ type Options struct {
 	MaxBatchGetValueBytes int64
 	CommitTelemetry       bool
 	RecoveryCapacity      storage.RecoveryCapacity
+	CachePool             *CachePool
 }
 
-// RestoreLimits bounds the logical value cache charge and encoded size of each live
-// record in a restored image. Zero fields select the same defaults as Open.
+// RestoreLimits bounds the encoded size of each live record in a restored image.
+// Zero selects the same default as Open.
 type RestoreLimits struct {
-	ValueCacheBudgetBytes int64
-	MaxRecordBytes        int64
+	MaxRecordBytes int64
 }
 
 // RestoreLimits returns the settings used to verify a restored image.
 func (o Options) RestoreLimits() RestoreLimits {
-	return RestoreLimits{ValueCacheBudgetBytes: o.ValueCacheBudgetBytes, MaxRecordBytes: o.MaxRecordBytes}
+	return RestoreLimits{MaxRecordBytes: o.MaxRecordBytes}
 }
 
 func (l RestoreLimits) normalized() (RestoreLimits, error) {
-	if l.ValueCacheBudgetBytes == 0 {
-		l.ValueCacheBudgetBytes = 128 << 20
-	}
 	if l.MaxRecordBytes == 0 {
 		l.MaxRecordBytes = 1 << 20
 	}
-	if l.ValueCacheBudgetBytes < entrysize.CacheMetadataBytes+1 || l.MaxRecordBytes < format.RecordHeaderBytes+1 ||
-		l.MaxRecordBytes > math.MaxInt64-format.SegmentHeaderBytes {
-		return l, fmt.Errorf("%w: invalid value cache budget or maximum record size", ErrInvalidOptions)
+	if l.MaxRecordBytes < format.RecordHeaderBytes+1 || l.MaxRecordBytes > math.MaxInt64-format.SegmentHeaderBytes {
+		return l, fmt.Errorf("%w: invalid maximum record size", ErrInvalidOptions)
 	}
 	return l, nil
 }
 
 func (o Options) normalized() (Options, error) {
+	if o.CachePool != nil {
+		if o.CachePool.pool == nil {
+			return o, fmt.Errorf("%w: uninitialized CachePool", ErrInvalidOptions)
+		}
+		if o.CachePool.pool.IsClosed() {
+			return o, ErrClosed
+		}
+	}
 	if o.OpenValidation > Indexed {
 		return o, fmt.Errorf("%w: unknown open validation %d", ErrInvalidOptions, o.OpenValidation)
 	}
@@ -95,7 +102,11 @@ func (o Options) normalized() (Options, error) {
 		}
 	case IndexBTree:
 		if o.BTreeMemoryBudgetBytes == 0 {
-			o.BTreeMemoryBudgetBytes = defaultBTreeMemoryBudgetBytes
+			if o.CachePool != nil {
+				o.BTreeMemoryBudgetBytes = defaultPooledBTreeMemoryBudgetBytes
+			} else {
+				o.BTreeMemoryBudgetBytes = defaultBTreeMemoryBudgetBytes
+			}
 		}
 		if o.BTreeMemoryBudgetBytes < 1<<20 {
 			return o, fmt.Errorf("%w: BTreeMemoryBudgetBytes must be at least 1 MiB", ErrInvalidOptions)
@@ -103,14 +114,22 @@ func (o Options) normalized() (Options, error) {
 	default:
 		return o, fmt.Errorf("%w: unknown index mode %d", ErrInvalidOptions, o.IndexMode)
 	}
-	if o.ReadFileHandles < 0 || o.TargetSegmentBytes < 0 || o.BatchGetReadConcurrency < 0 || o.MaxBatchGetValueBytes < 0 {
+	if o.ValueCacheBudgetBytes < 0 || o.ReadFileHandles < 0 || o.TargetSegmentBytes < 0 || o.BatchGetReadConcurrency < 0 || o.MaxBatchGetValueBytes < 0 {
 		return o, fmt.Errorf("%w: negative setting", ErrInvalidOptions)
+	}
+	if o.CachePool == nil {
+		if o.ValueCacheBudgetBytes == 0 {
+			o.ValueCacheBudgetBytes = 128 << 20
+		}
+		if o.ValueCacheBudgetBytes < entrysize.CacheMetadataBytes+1 {
+			return o, fmt.Errorf("%w: invalid value cache budget", ErrInvalidOptions)
+		}
 	}
 	limits, err := o.RestoreLimits().normalized()
 	if err != nil {
 		return o, err
 	}
-	o.ValueCacheBudgetBytes, o.MaxRecordBytes = limits.ValueCacheBudgetBytes, limits.MaxRecordBytes
+	o.MaxRecordBytes = limits.MaxRecordBytes
 	if o.ReadFileHandles == 0 {
 		o.ReadFileHandles = 256
 	}
@@ -138,17 +157,16 @@ func (o Options) checkSize(key, value uint64) error {
 }
 
 func (o Options) checkEntryLimits(key, value uint64) *SizeError {
-	var recordBytes, cacheCharge uint64
+	var recordBytes uint64
 	overflow := !entrysize.Representable(key, value)
 	if !overflow {
 		recordBytes = entrysize.RecordBytes(key, value)
-		cacheCharge = entrysize.CacheCharge(key, value)
-		if recordBytes <= uint64(o.MaxRecordBytes) && recordBytes <= math.MaxInt && cacheCharge <= uint64(o.ValueCacheBudgetBytes) {
+		if recordBytes <= uint64(o.MaxRecordBytes) && recordBytes <= math.MaxInt {
 			return nil
 		}
 	}
 	return &SizeError{
-		KeyBytes: key, ValueBytes: value, RecordBytes: recordBytes, ValueCacheChargeBytes: cacheCharge,
-		MaxRecordBytes: o.MaxRecordBytes, ValueCacheBudgetBytes: o.ValueCacheBudgetBytes, Overflow: overflow,
+		KeyBytes: key, ValueBytes: value, RecordBytes: recordBytes,
+		MaxRecordBytes: o.MaxRecordBytes, Overflow: overflow,
 	}
 }

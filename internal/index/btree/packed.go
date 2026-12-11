@@ -9,6 +9,7 @@ import (
 	"os"
 	"strings"
 
+	"github.com/anaregdesign/tarp/internal/cache"
 	"github.com/anaregdesign/tarp/internal/format"
 	"github.com/anaregdesign/tarp/internal/index"
 )
@@ -116,22 +117,40 @@ func readPacked(r io.Reader, b []byte) error {
 // OpenPacked uses a verified immutable page source directly and writes mutable
 // pages into a private overlay. The source must authenticate every page read
 // against the same checkpoint as its header. Ownership transfers on success.
-func OpenPacked(ctx context.Context, source io.ReaderAt, closer io.Closer, size int64, dir string, budget int64) (_ index.Backend, result error) {
+func OpenPacked(ctx context.Context, source io.ReaderAt, closer io.Closer, size int64, dir string, budget int64) (index.Backend, error) {
+	return OpenPackedWithPool(ctx, source, closer, size, dir, budget, nil)
+}
+
+// OpenPackedWithPool behaves like OpenPacked while caching clean read-only
+// pages in pool when non-nil.
+func OpenPackedWithPool(ctx context.Context, source io.ReaderAt, closer io.Closer, size int64, dir string, budget int64, pool *cache.PoolPageSpace) (_ index.Backend, result error) {
 	if err := ctx.Err(); err != nil {
+		if pool != nil {
+			pool.Close()
+		}
 		return nil, err
 	}
 	if size < packedHeaderBytes {
+		if pool != nil {
+			pool.Close()
+		}
 		return nil, ErrInvalidPacked
 	}
 	var b [packedHeaderBytes]byte
 	if err := readPacked(io.NewSectionReader(source, 0, packedHeaderBytes), b[:]); err != nil {
+		if pool != nil {
+			pool.Close()
+		}
 		return nil, err
 	}
 	h, err := decodePackedHeader(b[:], size)
 	if err != nil {
+		if pool != nil {
+			pool.Close()
+		}
 		return nil, err
 	}
-	backend, err := NewIn(dir, budget)
+	backend, err := NewInWithPool(dir, budget, pool)
 	if err != nil {
 		return nil, err
 	}
@@ -169,7 +188,18 @@ func OpenPacked(ctx context.Context, source io.ReaderAt, closer io.Closer, size 
 // after checking all pages and the complete routing topology. The optional
 // visitor receives live entries in key order and can check DATA-specific
 // bounds. Its partial results must be discarded on any error.
-func ImportPacked(ctx context.Context, r io.Reader, size int64, dir string, budget int64, visit func(string, index.Address) error) (_ index.Backend, result error) {
+func ImportPacked(ctx context.Context, r io.Reader, size int64, dir string, budget int64, visit func(string, index.Address) error) (index.Backend, error) {
+	return ImportPackedWithPool(ctx, r, size, dir, budget, nil, visit)
+}
+
+// ImportPackedWithPool validates a full packed checkpoint without churning pool
+// during the sequential scan, then attaches pool on success.
+func ImportPackedWithPool(ctx context.Context, r io.Reader, size int64, dir string, budget int64, pool *cache.PoolPageSpace, visit func(string, index.Address) error) (_ index.Backend, result error) {
+	defer func() {
+		if result != nil && pool != nil {
+			pool.Close()
+		}
+	}()
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -223,6 +253,10 @@ func ImportPacked(ctx context.Context, r io.Reader, size int64, dir string, budg
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	if pool != nil {
+		t.p.dropCleanLocalLocked()
+		t.p.pool = pool
 	}
 	t.root, t.count, t.packed = h.root, int(h.keys), h
 	t.p.root.Store(h.root)

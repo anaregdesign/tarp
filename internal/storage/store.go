@@ -31,36 +31,35 @@ var (
 )
 
 type Config struct {
-	ValueCacheBudgetBytes, MaxRecordBytes, TargetSegmentBytes int64
-	Handles                                                   int
-	IndexedOpen                                               bool
-	RecoveryCapacity                                          RecoveryCapacity
-	RequireRecoveryEnrollment                                 bool
+	MaxRecordBytes, TargetSegmentBytes int64
+	Handles                            int
+	IndexedOpen                        bool
+	RecoveryCapacity                   RecoveryCapacity
+	RequireRecoveryEnrollment          bool
 }
 
-// LiveRecordSizes measures the largest encoded record and value-cache charge among live keys.
-// Both measurements are zero for an empty image.
+// LiveRecordSizes measures the largest encoded record among live keys.
+// It is zero for an empty image.
 type LiveRecordSizes struct {
-	LargestLiveCacheChargeBytes, LargestLiveRecordBytes int64
+	LargestLiveRecordBytes int64
 }
 
 // CheckLimits compares normalized settings with the live record requirements.
 func (cfg Config) CheckLimits(sizes LiveRecordSizes) error {
-	if cfg.ValueCacheBudgetBytes < sizes.LargestLiveCacheChargeBytes || cfg.MaxRecordBytes < sizes.LargestLiveRecordBytes {
+	if cfg.MaxRecordBytes < sizes.LargestLiveRecordBytes {
 		return &CompatibilityError{
-			RequiredValueCacheBudgetBytes: sizes.LargestLiveCacheChargeBytes,
-			RequiredMaxRecordBytes:        sizes.LargestLiveRecordBytes,
+			RequiredMaxRecordBytes: sizes.LargestLiveRecordBytes,
 		}
 	}
 	return nil
 }
 
 type CompatibilityError struct {
-	RequiredValueCacheBudgetBytes, RequiredMaxRecordBytes int64
+	RequiredMaxRecordBytes int64
 }
 
 func (e *CompatibilityError) Error() string {
-	return fmt.Sprintf("storage: require value cache budget >= %d bytes, max record size >= %d bytes", e.RequiredValueCacheBudgetBytes, e.RequiredMaxRecordBytes)
+	return fmt.Sprintf("storage: require max record size >= %d bytes", e.RequiredMaxRecordBytes)
 }
 
 // DataSegment tracks the identity, ownership and accounting of one physical DATA

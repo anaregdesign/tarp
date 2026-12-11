@@ -42,9 +42,9 @@ func (db *DB) ReadStats(s *Stats) {
 
 func (db *DB) readStatsLocked(s *Stats) {
 	*s = db.stats
-	if db.cache != nil {
+	if db.cache.valid() {
 		s.ValueCache.UsedBytes = uint64(db.cache.Bytes())
-		s.ValueCache.LimitBytes = uint64(db.opts.ValueCacheBudgetBytes)
+		s.ValueCache.LimitBytes = db.cache.LimitBytes(db.opts)
 		s.ValueCache.Evictions = db.cache.Evictions()
 		s.ObsoletePutBytes = s.SelectedDataBytes - s.SelectedSegments*format.SegmentHeaderBytes - s.LiveRecordBytes - s.TombstoneBytes
 	}

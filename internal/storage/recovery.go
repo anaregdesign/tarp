@@ -7,11 +7,9 @@ import (
 	"fmt"
 	"hash"
 	"io"
-	"math"
 	"os"
 	"path/filepath"
 
-	"github.com/anaregdesign/tarp/internal/entrysize"
 	"github.com/anaregdesign/tarp/internal/format"
 	"github.com/anaregdesign/tarp/internal/index"
 	"github.com/anaregdesign/tarp/internal/index/memory"
@@ -193,20 +191,10 @@ func scanSelectedRecords(ctx context.Context, rd io.ReaderAt, entry format.Catal
 	return nil
 }
 
-func (image *Image) measure(key string, recordBytes, valueBytes int64) error {
+func (image *Image) measure(_ string, recordBytes, valueBytes int64) error {
 	image.LiveKeys++
 	image.LargestLiveValueBytes = max(image.LargestLiveValueBytes, valueBytes)
-	if recordBytes <= image.LargestLiveRecordBytes {
-		return nil
-	}
-	charge := entrysize.CacheCharge(uint64(len(key)), uint64(valueBytes))
-	if charge > math.MaxInt64 {
-		return fmt.Errorf("%w: unrepresentable live cache charge", ErrCorrupt)
-	}
-	image.LiveRecordSizes = LiveRecordSizes{
-		LargestLiveCacheChargeBytes: int64(charge),
-		LargestLiveRecordBytes:      recordBytes,
-	}
+	image.LargestLiveRecordBytes = max(image.LargestLiveRecordBytes, recordBytes)
 	return nil
 }
 

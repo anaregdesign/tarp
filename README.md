@@ -439,6 +439,13 @@ candidate DATA preparation and publication. A successful commit clears
 the value cache. See [the durability contract](docs/durability.md#commit-and-recovery)
 for the recovery outcomes.
 
+To initialize a fresh B+tree database directly from a sorted stream (including
+multi-GiB checkpoints with millions of keys), call `tarp.CreateSorted(ctx, dir, opts, entries)`
+or `tarp.CreateSortedTyped(...)`. `CreateSorted` writes sequential snapshot DATA
+segments and builds the B+tree index bottom-up in a single streaming pass without
+an input spool or entry-count cap, up to `MaxStagedApplyBytes` (64 GiB) total and
+`MaxRecordBytes` per record.
+
 ## Consistent read snapshots
 
 Call `db.Snapshot()` on a `DB`, `TypedDB`, or `View` to capture a consistent
@@ -622,8 +629,9 @@ the commit sync protocol.
 | --- | ---: | --- |
 | `OpenValidation` | `Full` | Select how Open verifies DATA covered by an index checkpoint. Both runtime backends support both validation modes. |
 | `IndexMode` | `IndexBTree` | Selects a built-in key index for this Open. |
-| `BTreeMemoryBudgetBytes` | 128 MiB for `IndexBTree` | B+tree workspace budget, minimum 1 MiB. Leave zero for `IndexMemory`. |
-| `ValueCacheBudgetBytes` | 128 MiB | Total logical charge of keys, values and entry metadata in the value LRU. A Put must fit as a single entry. |
+| `BTreeMemoryBudgetBytes` | 128 MiB standalone, 8 MiB with `CachePool` | DB-local B+tree workspace and dirty write-back budget, minimum 1 MiB. Leave zero for `IndexMemory`. |
+| `ValueCacheBudgetBytes` | 128 MiB standalone, ignored with `CachePool` | Logical charge of keys, values and entry metadata in the per-DB value LRU when `CachePool` is nil. Larger entries up to `MaxRecordBytes` bypass cache insertion. |
+| `CachePool` | `nil` | Optional `*CachePool` sharing clean values and clean flushed B+tree pages across multiple DBs while keeping dirty B+tree pages DB-local. |
 | `MaxRecordBytes` | 1 MiB | One encoded record, including its 48-byte header, key and value. |
 | `TargetSegmentBytes` | 256 MiB | Target size for each new log or snapshot segment. Bounds the total input to small-segment repacking and the output of grouped log cleaning. |
 | `ReadFileHandles` | 256 | Maximum number of reusable DATA handles for cache misses. These handles share the process descriptor limit with other files. On descriptor exhaustion, Tarp retries once after evicting an idle DATA handle when one is available. |
@@ -632,11 +640,14 @@ the commit sync protocol.
 
 For an encoded key of `K` bytes and an encoded value of `V` bytes, a Put has
 `K + V` record payload bytes, `48 + K + V` encoded record bytes, and a logical
-value-cache charge of `128 + K + V` bytes. An entry that exceeds either limit returns
-`ErrTooLarge`. For example, the default record limit permits a 1,048,512-byte
-value with a 16-byte key. When several individually admissible entries fill the
-cache, the least recently used entries are evicted. The selected index, Go
-runtime overhead, in-flight operations and OS page cache use additional memory.
+value-cache charge of `128 + K + V` bytes. An entry whose encoded record exceeds
+`MaxRecordBytes` returns `ErrTooLarge`; an admissible entry whose cache charge
+exceeds the value-cache or shard budget still succeeds and bypasses cache insertion
+after invalidating any prior cached value for that key. For example, the default
+record limit permits a 1,048,512-byte value with a 16-byte key. When several
+cached entries fill the budget, the least recently used entries are evicted. The
+selected index, Go runtime overhead, in-flight operations and OS page cache use
+additional memory.
 
 The effective target is at least `64 + MaxRecordBytes` so a whole record fits.
 An exact fit stays in the current file. If the next append would exceed the
@@ -665,7 +676,7 @@ return tarp.Restore(ctx, tarp.RestoreRequest{
 })
 ```
 
-`RestoreRequest.Limits` defaults to the same cache and record limits as
+`RestoreRequest.Limits` defaults to the same `MaxRecordBytes` limit as
 `Open`. Set `Limits: opts.RestoreLimits()` to reuse explicit limits.
 Configure handles, batch read concurrency
 and the segment target when opening the restored DB.
@@ -696,11 +707,10 @@ if err := info.CheckLimits(opts.RestoreLimits()); err != nil {
 records. It writes no files and can make multiple passes over large backups.
 For a single DATA replay using temporary disk space, call
 `VerifyBackupWithScratch(ctx, backupDir, scratchDir)` with an existing
-directory outside the backup. `info.LargestLiveCacheChargeBytes` and
-`info.LargestLiveRecordBytes` measure the largest value-cache charge and
-encoded record length across live entries. Both
-are zero for an empty backup. A verification error returns a zero report.
-`info.CheckLimits` compares these sizes with a target configuration in memory.
+directory outside the backup. `info.LargestLiveRecordBytes` measures the
+largest encoded record length across live entries, and is zero for an empty
+backup. A verification error returns a zero report. `info.CheckLimits`
+compares this size with a target configuration in memory.
 `Restore` enforces the target limits and independently verifies the copied
 database before publishing it.
 Pass the restored directory to `OpenExisting`. Passing the backup directory

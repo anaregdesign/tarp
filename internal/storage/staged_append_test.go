@@ -17,7 +17,7 @@ func TestStagedAppendSelectsEverySegmentAtOneFrontier(t *testing.T) {
 		for _, count := range []int{1, 2, 3} {
 			t.Run(fmt.Sprintf("prior=%t/count=%d", prior, count), func(t *testing.T) {
 				dir := t.TempDir()
-				cfg := Config{ValueCacheBudgetBytes: 1024, MaxRecordBytes: 128, TargetSegmentBytes: 192, Handles: 1}
+				cfg := Config{MaxRecordBytes: 128, TargetSegmentBytes: 192, Handles: 1}
 				store, err := openTestStore(t, dir, cfg, nil)
 				if err != nil {
 					t.Fatal(err)
@@ -108,7 +108,7 @@ func TestStagedAppendSelectsEverySegmentAtOneFrontier(t *testing.T) {
 
 func TestStagedAppendDiscardsPartialPrivateWrite(t *testing.T) {
 	dir := t.TempDir()
-	cfg := Config{ValueCacheBudgetBytes: 1024, MaxRecordBytes: 128, TargetSegmentBytes: 192, Handles: 1}
+	cfg := Config{MaxRecordBytes: 128, TargetSegmentBytes: 192, Handles: 1}
 	store, err := openTestStore(t, dir, cfg, nil)
 	if err != nil {
 		t.Fatal(err)

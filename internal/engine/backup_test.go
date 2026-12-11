@@ -162,7 +162,7 @@ func TestRestoreRejectsInconsistentBackupImage(t *testing.T) {
 				Source:      source,
 				Destination: filepath.Join(parent, "restored"),
 				// Even when target limits are insufficient, verify the entire source first.
-				Limits: RestoreLimits{ValueCacheBudgetBytes: 129, MaxRecordBytes: 49},
+				Limits: RestoreLimits{MaxRecordBytes: 49},
 			})
 			var op *OpError
 			if !errors.Is(err, ErrCorrupt) || errors.Is(err, ErrUnsupportedFormat) || !errors.As(err, &op) || op.Outcome != NotApplied ||
@@ -938,13 +938,13 @@ func TestRestoreValidationAndNoReplace(t *testing.T) {
 		t.Fatalf("restored over empty existing directory: %v", err)
 	}
 	opts := testOptions()
-	opts.ValueCacheBudgetBytes = 140
+	opts.MaxRecordBytes = 50
 	if err := Restore(context.Background(), RestoreRequest{
 		Source:      backup,
 		Destination: filepath.Join(t.TempDir(), "small"),
 		Limits:      opts.RestoreLimits(),
 	}); !errors.Is(err, ErrIncompatibleOptions) {
-		t.Fatalf("restore smaller cache: %v", err)
+		t.Fatalf("restore smaller record limit: %v", err)
 	}
 	if !reflect.DeepEqual(before, directoryBytes(t, backup)) {
 		t.Fatal("restore changed backup")

@@ -131,7 +131,7 @@ func TestUnpublishedReplayDropsCorruptHistoryAndCanRetry(t *testing.T) {
 // recoverable by treating the suffix as an independent initial bulk build.
 func TestIndexCheckpointSuffixMatchesAuthoritativeReplay(t *testing.T) {
 	dir, scratch := t.TempDir(), t.TempDir()
-	cfg := Config{Handles: 1, ValueCacheBudgetBytes: 2048, MaxRecordBytes: 1024, TargetSegmentBytes: 4096}
+	cfg := Config{Handles: 1, MaxRecordBytes: 1024, TargetSegmentBytes: 4096}
 	s, err := openTestStore(t, dir, cfg, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -188,7 +188,7 @@ func TestIndexCheckpointSuffixMatchesAuthoritativeReplay(t *testing.T) {
 	if err := want.rebuildIndexFromData(t.Context(), oracle); err != nil {
 		t.Fatal(err)
 	}
-	cfg.MaxRecordBytes, cfg.ValueCacheBudgetBytes = want.LargestLiveRecordBytes, want.LargestLiveCacheChargeBytes
+	cfg.MaxRecordBytes = want.LargestLiveRecordBytes
 	fresh := func(*Store) (index.Backend, error) { return memory.New(), nil }
 	load := func(ctx context.Context, _ *Store, r io.Reader, n int64, visit func(string, index.Address) error) (index.Backend, error) {
 		return btree.ImportPacked(ctx, r, n, scratch, btree.MinBudget, visit)
@@ -292,7 +292,7 @@ func TestIndexCheckpointSuffixMatchesAuthoritativeReplay(t *testing.T) {
 }
 
 func TestOpenRejectsIndexFromDivergentCopyAndRetriesFromDATA(t *testing.T) {
-	cfg := Config{Handles: 1, ValueCacheBudgetBytes: 1024, MaxRecordBytes: 200, TargetSegmentBytes: 1024, IndexedOpen: true}
+	cfg := Config{Handles: 1, MaxRecordBytes: 200, TargetSegmentBytes: 1024, IndexedOpen: true}
 	dir, clone, scratch := t.TempDir(), t.TempDir(), t.TempDir()
 	db, err := openTestStore(t, dir, cfg, nil)
 	if err != nil {

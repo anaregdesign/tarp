@@ -316,6 +316,7 @@ func (db *DB) checkpointAttempt(ctx context.Context, mode checkpointMode) (resul
 	defer db.writer.Unlock()
 	db.memoryRemap = nil
 	db.layoutRemapping = false
+	db.purgeCleanIndexPages()
 	if err := db.health(); err != nil {
 		return result, &OpError{Operation: "compact", Phase: "post-publication", Outcome: Committed, Err: errors.Join(err, publishedErr)}
 	}

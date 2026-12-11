@@ -55,7 +55,7 @@ func (o Observer) Store(inspect func(*storage.Store)) {
 func (o Observer) Cache(inspect func(*cache.Cache)) {
 	o.db.state.Lock()
 	defer o.db.state.Unlock()
-	inspect(o.db.cache)
+	inspect(o.db.cache.local)
 }
 
 // IndexMetrics observes the backend's own counters without enumerating keys.
@@ -98,8 +98,9 @@ func (o Observer) memoryEntries() map[string]index.Address {
 
 func (o Observer) ClearCache() {
 	o.db.state.Lock()
-	defer o.db.state.Unlock()
 	o.db.cache.Clear()
+	o.db.state.Unlock()
+	o.db.purgeCleanIndexPages()
 }
 
 // CloseAndRetainMemoryIndex transfers the memory index and DATA segment registry to

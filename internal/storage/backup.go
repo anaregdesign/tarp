@@ -257,7 +257,7 @@ func acquireBackupDestination(ctx context.Context, stage string, bytes uint64,
 func writeBackupMetadata(capture *Capture, cfg Config, fs *IO, stage, point string, beforeWrite func([2]backupMetadataFile) error) (format.Backup, error) {
 	frontier, manifest := capture.PortableCatalog()
 	meta := format.Backup{UUID: frontier.UUID, LastUserSequence: frontier.LastUserSequence, CheckpointCutoffSequence: capture.Catalog.CheckpointCutoffSequence,
-		SourceValueCacheBudgetBytes: cfg.ValueCacheBudgetBytes, SourceMaxRecordBytes: cfg.MaxRecordBytes}
+		SourceMaxRecordBytes: cfg.MaxRecordBytes}
 	files := [...]backupMetadataFile{
 		{"CURRENT", format.EncodeFrontier(frontier)},
 		{ManifestName(frontier.UUID, frontier.ManifestID), manifest},

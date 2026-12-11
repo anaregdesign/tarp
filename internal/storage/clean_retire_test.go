@@ -14,7 +14,7 @@ func TestCheckpointRetiresAllKnownFilesWithOneDirectorySync(t *testing.T) {
 		}
 		return nil
 	}}
-	s, err := openTestStore(t, t.TempDir(), Config{ValueCacheBudgetBytes: 1024, MaxRecordBytes: 64, TargetSegmentBytes: 1024, Handles: 1}, fs)
+	s, err := openTestStore(t, t.TempDir(), Config{MaxRecordBytes: 64, TargetSegmentBytes: 1024, Handles: 1}, fs)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -32,7 +32,7 @@ func TestCheckpointRetiresAllKnownFilesWithOneDirectorySync(t *testing.T) {
 }
 
 func TestAutomaticRetirementVisitsBoundedDataAndPreservesPins(t *testing.T) {
-	s, err := openTestStore(t, t.TempDir(), Config{ValueCacheBudgetBytes: 1024, MaxRecordBytes: 64, TargetSegmentBytes: 1024, Handles: 1}, nil)
+	s, err := openTestStore(t, t.TempDir(), Config{MaxRecordBytes: 64, TargetSegmentBytes: 1024, Handles: 1}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
