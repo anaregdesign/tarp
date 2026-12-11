@@ -7,6 +7,7 @@ import (
 	"math"
 	"os"
 
+	"github.com/anaregdesign/tarp/internal/cache"
 	"github.com/anaregdesign/tarp/internal/index"
 )
 
@@ -43,14 +44,26 @@ func PackedOverlayLayout(header []byte, size int64) (OverlayLayout, error) {
 // OpenOverlay uses an authenticated reader for the complete immutable page
 // space. Its byte offsets are (pageID - 1) * PackedPageBytes. Holes must not
 // be reachable. The caller retains closer on error and transfers it on success.
-func OpenOverlay(ctx context.Context, pages io.ReaderAt, closer io.Closer, layout OverlayLayout, dir string, budget int64) (_ index.Backend, result error) {
+func OpenOverlay(ctx context.Context, pages io.ReaderAt, closer io.Closer, layout OverlayLayout, dir string, budget int64) (index.Backend, error) {
+	return OpenOverlayWithPool(ctx, pages, closer, layout, dir, budget, nil)
+}
+
+// OpenOverlayWithPool behaves like OpenOverlay while caching clean read-only
+// pages in pool when non-nil.
+func OpenOverlayWithPool(ctx context.Context, pages io.ReaderAt, closer io.Closer, layout OverlayLayout, dir string, budget int64, pool *cache.PoolPageSpace) (_ index.Backend, result error) {
 	if err := ctx.Err(); err != nil {
+		if pool != nil {
+			pool.Close()
+		}
 		return nil, err
 	}
 	if !layout.valid() || pages == nil && layout.Top != 0 {
+		if pool != nil {
+			pool.Close()
+		}
 		return nil, ErrInvalidPacked
 	}
-	backend, err := NewIn(dir, budget)
+	backend, err := NewInWithPool(dir, budget, pool)
 	if err != nil {
 		return nil, err
 	}

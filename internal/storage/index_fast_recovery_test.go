@@ -79,7 +79,7 @@ func appendFastTestBase(t *testing.T, s *Store) {
 }
 
 func TestFastIndexReopensAfterCoveredAndSuffixSegmentsAreCleaned(t *testing.T) {
-	cfg := Config{IndexedOpen: true, Handles: 1, MaxRecordBytes: 1 << 20, ValueCacheBudgetBytes: 4 << 20, TargetSegmentBytes: 4 << 20}
+	cfg := Config{IndexedOpen: true, Handles: 1, MaxRecordBytes: 1 << 20, TargetSegmentBytes: 4 << 20}
 	dir := t.TempDir()
 	s, err := openTestStore(t, dir, cfg, nil)
 	if err != nil {
@@ -166,7 +166,7 @@ func TestFastIndexReopensAfterCoveredAndSuffixSegmentsAreCleaned(t *testing.T) {
 }
 
 func TestFastIndexVerifiesColdPagesOnAccess(t *testing.T) {
-	cfg := Config{IndexedOpen: true, Handles: 1, MaxRecordBytes: 1 << 20, ValueCacheBudgetBytes: 4 << 20, TargetSegmentBytes: 4 << 20}
+	cfg := Config{IndexedOpen: true, Handles: 1, MaxRecordBytes: 1 << 20, TargetSegmentBytes: 4 << 20}
 	dir := t.TempDir()
 	s, err := openTestStore(t, dir, cfg, nil)
 	if err != nil {
@@ -223,7 +223,7 @@ func TestFastIndexVerifiesColdPagesOnAccess(t *testing.T) {
 }
 
 func TestFastIndexKeepsReadingAfterItsFileIsRetired(t *testing.T) {
-	cfg := Config{IndexedOpen: true, Handles: 1, MaxRecordBytes: 1 << 20, ValueCacheBudgetBytes: 4 << 20, TargetSegmentBytes: 4 << 20}
+	cfg := Config{IndexedOpen: true, Handles: 1, MaxRecordBytes: 1 << 20, TargetSegmentBytes: 4 << 20}
 	dir := t.TempDir()
 	s, err := openTestStore(t, dir, cfg, nil)
 	if err != nil {
@@ -254,7 +254,7 @@ func TestFastIndexKeepsReadingAfterItsFileIsRetired(t *testing.T) {
 }
 
 func TestFastIndexFallsBackWhenDeletedMaximumWouldRejectSmallerOptions(t *testing.T) {
-	cfg := Config{IndexedOpen: true, Handles: 1, MaxRecordBytes: 1 << 20, ValueCacheBudgetBytes: 4 << 20, TargetSegmentBytes: 4 << 20}
+	cfg := Config{IndexedOpen: true, Handles: 1, MaxRecordBytes: 1 << 20, TargetSegmentBytes: 4 << 20}
 	dir := t.TempDir()
 	s, err := openTestStore(t, dir, cfg, nil)
 	if err != nil {

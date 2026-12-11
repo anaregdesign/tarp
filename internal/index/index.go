@@ -103,6 +103,9 @@ type Backend interface {
 // Meter reports B+tree pager activity. A file read may hit the OS page cache.
 type Meter interface{ Metrics() Metrics }
 
+// CleanCachePurger drops clean shared-pool pages owned by an index backend.
+type CleanCachePurger interface{ PurgeCleanPages() }
+
 type Metrics struct {
 	PageReads, BranchReads, LeafReads, OverflowReads uint64
 	// CacheBytes charges page buffers and their cache entries. ScratchBytes

@@ -16,7 +16,7 @@ import (
 func newBackupTestIndex() (index.Backend, error) { return memory.New(), nil }
 
 func TestRestoreRejectsStagedBytesThatDifferFromBackup(t *testing.T) {
-	cfg := Config{Handles: 1, ValueCacheBudgetBytes: 1024, MaxRecordBytes: 256, TargetSegmentBytes: 1024}
+	cfg := Config{Handles: 1, MaxRecordBytes: 256, TargetSegmentBytes: 1024}
 	store, err := openTestStore(t, t.TempDir(), cfg, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -171,7 +171,7 @@ func TestRestoreVerifierCarriesOnlySourceSpillDecisionToStage(t *testing.T) {
 }
 
 func TestRestoreVerifiesSealedDigestEvenWhenBackupFileListMatches(t *testing.T) {
-	cfg := Config{ValueCacheBudgetBytes: 1024, MaxRecordBytes: 128, TargetSegmentBytes: 256, Handles: 1}
+	cfg := Config{MaxRecordBytes: 128, TargetSegmentBytes: 256, Handles: 1}
 	store, err := openTestStore(t, t.TempDir(), cfg, nil)
 	if err != nil {
 		t.Fatal(err)

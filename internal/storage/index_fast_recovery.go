@@ -7,7 +7,6 @@ import (
 	"io"
 	"math"
 
-	"github.com/anaregdesign/tarp/internal/entrysize"
 	"github.com/anaregdesign/tarp/internal/format"
 	"github.com/anaregdesign/tarp/internal/index"
 	"github.com/anaregdesign/tarp/internal/index/btree"
@@ -171,11 +170,7 @@ func prepareIndexReplayLimit(image *Image, file *selectedIndexFile, limit int64)
 	recovered.LiveKeys = keysTotal
 	recovered.LargestLiveValueBytes = int64(maxValue)
 	if largest != 0 {
-		charge := entrysize.CacheCharge(0, largest-format.RecordHeaderBytes)
-		if charge > math.MaxInt64 {
-			return recovered, nil, ErrIndexCheckpointUnusable
-		}
-		recovered.LiveRecordSizes = LiveRecordSizes{LargestLiveRecordBytes: int64(largest), LargestLiveCacheChargeBytes: int64(charge)}
+		recovered.LiveRecordSizes = LiveRecordSizes{LargestLiveRecordBytes: int64(largest)}
 	}
 	active, err := current.ActiveEntry(image.Current)
 	if err != nil {

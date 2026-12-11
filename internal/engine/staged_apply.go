@@ -515,5 +515,6 @@ func (s *stagedWriteStats) publish(db *DB, addedSegments, sealedBefore int) {
 	db.stats.WrittenRecords += s.records
 	db.maxSeenValueBytes = max(db.maxSeenValueBytes, s.maxValue)
 	db.cache.Clear()
+	db.purgeCleanIndexPages()
 	db.countWriteCommit(uint64(addedSegments))
 }

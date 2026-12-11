@@ -58,8 +58,7 @@ func TestExactLRUAgainstModel(t *testing.T) {
 			remove(k)
 			delete(values, k)
 		case 3:
-			c.BeginBatch()
-			got, found, _ := c.PeekBatch([]byte(k))
+			got, found := c.Peek([]byte(k))
 			want, exists := values[k]
 			if found != exists || !slices.Equal(got, want) {
 				t.Fatalf("peek %s: (%v, %t), want (%v, %t)", k, got, found, want, exists)
@@ -84,31 +83,26 @@ func TestExactLRUAgainstModel(t *testing.T) {
 	}
 }
 
-func TestBatchPeekAcrossGenerationWrap(t *testing.T) {
-	c := New(1024)
-	c.Put("a", nil)
-	c.BeginBatch()
-	for i := range 2 {
-		_, found, duplicate := c.PeekBatch([]byte("a"))
-		if !found || duplicate != (i > 0) {
-			t.Fatalf("peek %d: found %t, duplicate %t", i, found, duplicate)
-		}
+func TestOversizedPutInvalidatesPriorEntryWithoutPanicking(t *testing.T) {
+	c := New(MetadataBytes + 1 + 4)
+	c.Put("a", []byte("1234"))
+	if got, ok := c.Get([]byte("a")); !ok || string(got) != "1234" {
+		t.Fatalf("initial get = (%q, %t), want (1234, true)", got, ok)
 	}
-	c.batch = math.MaxUint64
-	c.BeginBatch()
-	if _, found, duplicate := c.PeekBatch([]byte("a")); !found || duplicate {
-		t.Fatalf("after wrap: found %t, duplicate %t", found, duplicate)
+	c.Put("a", []byte("12345"))
+	if got, ok := c.Get([]byte("a")); ok {
+		t.Fatalf("oversized overwrite retained stale value %q", got)
+	}
+	if c.Bytes() != 0 {
+		t.Fatalf("used = %d after oversized bypass, want 0", c.Bytes())
 	}
 }
 
-func TestOverwriteClearsBatchMark(t *testing.T) {
-	c := New(1024)
-	c.Put("a", []byte("old"))
-	c.BeginBatch()
-	c.PeekBatch([]byte("a"))
-	c.Put("a", []byte("new"))
-	if got, found, duplicate := c.PeekBatch([]byte("a")); string(got) != "new" || !found || duplicate {
-		t.Fatalf("after overwrite: got %q, found %t, duplicate %t", got, found, duplicate)
+func TestZeroBudgetCacheBypassesAllEntries(t *testing.T) {
+	c := New(0)
+	c.Put("a", []byte("x"))
+	if _, ok := c.Get([]byte("a")); ok || c.Bytes() != 0 {
+		t.Fatalf("zero-budget cache stored entry: used=%d", c.Bytes())
 	}
 }
 

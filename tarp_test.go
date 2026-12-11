@@ -595,9 +595,9 @@ func TestVerifiedBackupChecksDestinationLimitsBeforeRestore(t *testing.T) {
 		t.Fatal(err)
 	}
 	info, err := tarp.VerifyBackup(t.Context(), req.Source)
-	wantLimits := tarp.RestoreLimits{ValueCacheBudgetBytes: 128 + 1 + valueBytes, MaxRecordBytes: 48 + 1 + valueBytes}
+	wantLimits := tarp.RestoreLimits{MaxRecordBytes: 48 + 1 + valueBytes}
 	if err != nil || info.LastUserSequence != 1 || info.LiveKeys != 1 || info.DatabaseID == ([16]byte{}) ||
-		info.LargestLiveCacheChargeBytes != wantLimits.ValueCacheBudgetBytes || info.LargestLiveRecordBytes != wantLimits.MaxRecordBytes {
+		info.LargestLiveRecordBytes != wantLimits.MaxRecordBytes {
 		t.Fatalf("verified backup = %+v, %v", info, err)
 	}
 	if _, err := os.Lstat(filepath.Join(req.Source, "LOCK")); !errors.Is(err, os.ErrNotExist) {
@@ -617,13 +617,13 @@ func TestVerifiedBackupChecksDestinationLimitsBeforeRestore(t *testing.T) {
 	}
 	for _, limits := range []tarp.RestoreLimits{
 		{}, // The default record limit is too small.
-		{ValueCacheBudgetBytes: wantLimits.ValueCacheBudgetBytes - 1, MaxRecordBytes: wantLimits.MaxRecordBytes},
+		{MaxRecordBytes: wantLimits.MaxRecordBytes - 1},
 	} {
 		req.Limits = limits
 		for _, err := range []error{info.CheckLimits(limits), tarp.Restore(t.Context(), req)} {
 			var incompatible *tarp.CompatibilityError
 			if !errors.Is(err, tarp.ErrIncompatibleOptions) || !errors.As(err, &incompatible) ||
-				incompatible.RequiredValueCacheBudgetBytes != wantLimits.ValueCacheBudgetBytes || incompatible.RequiredMaxRecordBytes != wantLimits.MaxRecordBytes {
+				incompatible.RequiredMaxRecordBytes != wantLimits.MaxRecordBytes {
 				t.Fatalf("checking limits %+v: %v", limits, err)
 			}
 		}
@@ -631,7 +631,7 @@ func TestVerifiedBackupChecksDestinationLimitsBeforeRestore(t *testing.T) {
 			t.Fatalf("incompatible restore destination: %v", err)
 		}
 	}
-	opts := tarp.Options{ValueCacheBudgetBytes: wantLimits.ValueCacheBudgetBytes, MaxRecordBytes: wantLimits.MaxRecordBytes, ReadFileHandles: -1, TargetSegmentBytes: -1, BatchGetReadConcurrency: -1}
+	opts := tarp.Options{MaxRecordBytes: wantLimits.MaxRecordBytes, ReadFileHandles: -1, TargetSegmentBytes: -1, BatchGetReadConcurrency: -1}
 	req.Limits = opts.RestoreLimits()
 	if err := info.CheckLimits(req.Limits); err != nil {
 		t.Fatalf("check exact live record limits: %v", err)

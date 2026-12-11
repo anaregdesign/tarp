@@ -47,7 +47,7 @@ type DB struct {
 	indexGate sync.RWMutex
 	segments  map[uint64]*storage.DataSegment
 	revision  uint64 // protected by state
-	cache     *cache.Cache
+	cache     valueCache
 	failed    atomic.Pointer[failure]
 
 	life             engineMutex
@@ -134,7 +134,35 @@ func openDB(ctx context.Context, dir string, opts Options, existingOnly, require
 	if err != nil {
 		return nil, operationError("open", "recovery", err)
 	}
-	db := &DB{opts: opts, store: s, keys: keys, segments: make(map[uint64]*storage.DataSegment), cache: cache.New(opts.ValueCacheBudgetBytes), closed: make(chan struct{}), hooks: hooks}
+	vc, err := openValueCache(opts)
+	if err != nil {
+		_ = keys.Close()
+		_ = s.Close()
+		return nil, err
+	}
+	db := newOpenedDB(opts, s, keys, vc, hooks)
+	// Finish Open once it has durably initialized or enrolled the directory.
+	if err := ctx.Err(); err != nil && !s.Created && !s.EnrolledRecovery {
+		vc.Close()
+		return nil, operationError("open", "recovery", errors.Join(err, keys.Close(), s.Close()))
+	}
+	db.startMaintenance()
+	return db, nil
+}
+
+func openValueCache(opts Options) (valueCache, error) {
+	if opts.CachePool != nil {
+		space, err := opts.CachePool.openValueSpace()
+		if err != nil {
+			return valueCache{}, err
+		}
+		return valueCache{shared: space}, nil
+	}
+	return valueCache{local: cache.New(opts.ValueCacheBudgetBytes)}, nil
+}
+
+func newOpenedDB(opts Options, s *storage.Store, keys index.Backend, vc valueCache, hooks *Hooks) *DB {
+	db := &DB{opts: opts, store: s, keys: keys, segments: make(map[uint64]*storage.DataSegment), cache: vc, closed: make(chan struct{}), hooks: hooks}
 	db.mixedReserveLimit = s.Current.Reserve.BatchRecords
 	if opts.CommitTelemetry {
 		db.commitStats = new(commitstats.Recorder)
@@ -153,25 +181,24 @@ func openDB(ctx context.Context, dir string, opts Options, existingOnly, require
 	db.stats.LiveKeys = uint64(keys.Count())
 	db.initDataStats()
 	s.ReaderRetainsData = db.readSegments.retains
-	// Finish Open once it has durably initialized or enrolled the directory.
-	if err := ctx.Err(); err != nil && !s.Created && !s.EnrolledRecovery {
-		return nil, operationError("open", "recovery", errors.Join(err, keys.Close(), s.Close()))
-	}
-	db.startMaintenance()
-	return db, nil
+	return db
 }
 
 func openStore(ctx context.Context, dir string, opts Options, existingOnly bool, fs *storage.IO, requireRecovery bool) (*storage.Store, index.Backend, error) {
 	cfg := storage.Config{
-		IndexedOpen: opts.OpenValidation == Indexed, ValueCacheBudgetBytes: opts.ValueCacheBudgetBytes,
+		IndexedOpen:    opts.OpenValidation == Indexed,
 		MaxRecordBytes: opts.MaxRecordBytes, TargetSegmentBytes: opts.TargetSegmentBytes, Handles: opts.ReadFileHandles,
 		RecoveryCapacity: opts.RecoveryCapacity, RequireRecoveryEnrollment: requireRecovery,
 	}
 	return storage.OpenIndexed(ctx, dir, cfg, existingOnly, fs, func(s *storage.Store) (index.Backend, error) {
 		if open := s.RecoveryScratch(); open != nil {
-			return btree.NewWithScratch(opts.BTreeMemoryBudgetBytes/2, open)
+			pageSpace, err := opts.CachePool.openPageSpace()
+			if err != nil {
+				return nil, err
+			}
+			return btree.NewWithScratchWithPool(opts.BTreeMemoryBudgetBytes/2, open, pageSpace)
 		}
-		return openIndex(s, opts.IndexMode, opts.BTreeMemoryBudgetBytes/2)
+		return openForegroundIndex(s, opts.IndexMode, opts.BTreeMemoryBudgetBytes/2, opts.CachePool)
 	}, opts.importCheckpoint, opts.fastCheckpointImporter())
 }
 
@@ -615,9 +642,11 @@ func (db *DB) Close() error {
 	}
 	db.state.Lock()
 	db.readStatsLocked(&db.stats)
-	db.segments, db.cache = nil, nil
+	cacheToClose := db.cache
+	db.segments, db.cache = nil, valueCache{}
 	db.readSegments.clear()
 	db.state.Unlock()
+	cacheToClose.Close()
 	err := publicCause(errors.Join(checkpointErr, parityErr, errors.Join(unavailable...), db.keys.Close(), db.store.Close()))
 	if f := db.failed.Load(); f != nil {
 		err = errors.Join(f.err, err)
@@ -648,7 +677,7 @@ func publicCause(err error) error {
 	}
 	var incompatible *storage.CompatibilityError
 	if errors.As(err, &incompatible) {
-		return errors.Join(&CompatibilityError{RequiredValueCacheBudgetBytes: incompatible.RequiredValueCacheBudgetBytes, RequiredMaxRecordBytes: incompatible.RequiredMaxRecordBytes}, err)
+		return errors.Join(&CompatibilityError{RequiredMaxRecordBytes: incompatible.RequiredMaxRecordBytes}, err)
 	}
 	switch {
 	case errors.Is(err, format.ErrCorrupt):

@@ -16,7 +16,7 @@ import (
 // stripe and independently checked original bytes at the end.
 func protectedRecoveryFixture(t *testing.T, fs *IO) (*Store, *DataCheckpoint, CapturedSegment, []byte) {
 	t.Helper()
-	cfg := Config{ValueCacheBudgetBytes: 1 << 20, MaxRecordBytes: 1 << 20, TargetSegmentBytes: 2 << 20, Handles: 1}
+	cfg := Config{MaxRecordBytes: 1 << 20, TargetSegmentBytes: 2 << 20, Handles: 1}
 	s, err := openTestStore(t, t.TempDir(), cfg, fs)
 	if err != nil {
 		t.Fatal(err)

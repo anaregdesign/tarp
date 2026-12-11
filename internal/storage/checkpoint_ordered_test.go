@@ -15,7 +15,7 @@ import (
 )
 
 func TestCopyByKeyCarriesUnchangedRangeAfterInteriorInsertAndDelete(t *testing.T) {
-	s, err := openTestStore(t, t.TempDir(), Config{MaxRecordBytes: 1024, ValueCacheBudgetBytes: 2048, TargetSegmentBytes: 1024, Handles: 2}, nil)
+	s, err := openTestStore(t, t.TempDir(), Config{MaxRecordBytes: 1024, TargetSegmentBytes: 1024, Handles: 2}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -89,7 +89,7 @@ func TestCopyByKeyCarriesUnchangedRangeAfterInteriorInsertAndDelete(t *testing.T
 func TestCopyByKeyStreamsOversizedWinnerAndRetriesInsufficientStaging(t *testing.T) {
 	value := bytes.Repeat([]byte("v"), orderedWindowBytes+1)
 	target := int64(len(value)) + 1024
-	s, err := openTestStore(t, t.TempDir(), Config{ValueCacheBudgetBytes: target * 2, MaxRecordBytes: target - 64, TargetSegmentBytes: target, Handles: 2}, nil)
+	s, err := openTestStore(t, t.TempDir(), Config{MaxRecordBytes: target - 64, TargetSegmentBytes: target, Handles: 2}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -179,7 +179,7 @@ func TestCopyByKeyStreamsOversizedWinnerAndRetriesInsufficientStaging(t *testing
 // its own valid CRC). The initial sealed digest identified the first payload.
 func TestCopyByKeyRejectsChangedPayloadBetweenVerifiedScanAndCopy(t *testing.T) {
 	fs := &IO{}
-	cfg := Config{MaxRecordBytes: 128, ValueCacheBudgetBytes: 256, TargetSegmentBytes: 256, Handles: 1}
+	cfg := Config{MaxRecordBytes: 128, TargetSegmentBytes: 256, Handles: 1}
 	s, err := openTestStore(t, t.TempDir(), cfg, fs)
 	if err != nil {
 		t.Fatal(err)
@@ -249,7 +249,7 @@ func TestCopyByKeySeparatesInputPermissionFailuresFromPrivateWorkspace(t *testin
 		t.Run(tc.point, func(t *testing.T) {
 			fs := &IO{}
 			target := int64(orderedWindowBytes + 1024)
-			cfg := Config{MaxRecordBytes: target - 64, ValueCacheBudgetBytes: target, TargetSegmentBytes: target, Handles: 1}
+			cfg := Config{MaxRecordBytes: target - 64, TargetSegmentBytes: target, Handles: 1}
 			s, err := openTestStore(t, t.TempDir(), cfg, fs)
 			if err != nil {
 				t.Fatal(err)
@@ -309,7 +309,7 @@ func TestCopyByKeySeparatesInputPermissionFailuresFromPrivateWorkspace(t *testin
 func TestOrderedCheckpointInputPacesEachPassAndSeparatesSchedulingFailures(t *testing.T) {
 	const valueBytes = 3 * checkpointPaceBytes
 	target := int64(valueBytes + 1024)
-	s, err := openTestStore(t, t.TempDir(), Config{MaxRecordBytes: target - 64, ValueCacheBudgetBytes: target, TargetSegmentBytes: target, Handles: 1}, nil)
+	s, err := openTestStore(t, t.TempDir(), Config{MaxRecordBytes: target - 64, TargetSegmentBytes: target, Handles: 1}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

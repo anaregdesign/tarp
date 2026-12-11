@@ -418,9 +418,9 @@ func TestReopenCompatibilityBeforeTailCleanup(t *testing.T) {
 	}
 	before := directoryBytes(t, path)
 	opts := testOptions()
-	opts.ValueCacheBudgetBytes = 150
+	opts.MaxRecordBytes = 50
 	if _, err := Open(path, opts); !errors.Is(err, ErrIncompatibleOptions) {
-		t.Fatalf("smaller cache: %v", err)
+		t.Fatalf("smaller record limit: %v", err)
 	}
 	if !reflect.DeepEqual(before, directoryBytes(t, path)) {
 		t.Fatal("incompatible Open changed files")

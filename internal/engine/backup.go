@@ -166,7 +166,7 @@ func VerifyBackupWithScratch(ctx context.Context, source, scratch string) (stora
 
 func (l RestoreLimits) backupConfig() (storage.Config, error) {
 	limits, err := l.normalized()
-	return storage.Config{ValueCacheBudgetBytes: limits.ValueCacheBudgetBytes, MaxRecordBytes: limits.MaxRecordBytes}, err
+	return storage.Config{MaxRecordBytes: limits.MaxRecordBytes}, err
 }
 
 // Check reports whether these destination limits can hold the measured live records.

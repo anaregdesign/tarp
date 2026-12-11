@@ -33,7 +33,7 @@ func installTestIndexLayer(t *testing.T, s *Store) {
 }
 
 func TestIndexRefreshReadsOnlyRelocatedDataAtSameSequence(t *testing.T) {
-	cfg := Config{IndexedOpen: true, Handles: 1, MaxRecordBytes: 1 << 20, ValueCacheBudgetBytes: 4 << 20, TargetSegmentBytes: 4 << 20}
+	cfg := Config{IndexedOpen: true, Handles: 1, MaxRecordBytes: 1 << 20, TargetSegmentBytes: 4 << 20}
 	dir := t.TempDir()
 	reads := make(map[string]int64)
 	io := &IO{OpenRead: func(kind string, n int) { reads[kind] += int64(n) }}
@@ -131,7 +131,7 @@ func TestIndexRefreshReadsOnlyRelocatedDataAtSameSequence(t *testing.T) {
 }
 
 func TestIndexRefreshBoundsAndReplacesItsAncestors(t *testing.T) {
-	cfg := Config{IndexedOpen: true, Handles: 1, MaxRecordBytes: 1 << 20, ValueCacheBudgetBytes: 4 << 20, TargetSegmentBytes: 4 << 20}
+	cfg := Config{IndexedOpen: true, Handles: 1, MaxRecordBytes: 1 << 20, TargetSegmentBytes: 4 << 20}
 	dir := t.TempDir()
 	s, err := openTestStore(t, dir, cfg, nil)
 	if err != nil {

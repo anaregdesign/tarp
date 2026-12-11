@@ -75,9 +75,8 @@ const (
 // destination. A destination error alone allows continued use of a backup source.
 type OpError = engine.OpError
 
-// SizeError compares the encoded RecordBytes with MaxRecordBytes and the
-// logical ValueCacheChargeBytes with ValueCacheBudgetBytes. Overflow means
-// the costs do not fit in uint64.
+// SizeError compares the encoded RecordBytes with MaxRecordBytes.
+// Overflow means the costs do not fit in uint64.
 type SizeError = engine.SizeError
 
 // BatchKeyError identifies an empty input key in BatchGet, BatchPut,
@@ -110,6 +109,5 @@ type BatchLimitError = engine.BatchLimitError
 
 // CompatibilityError reports the minimum settings required by an existing image.
 // When an open or restore returns [ErrIncompatibleOptions], use [errors.As]
-// to retrieve RequiredValueCacheBudgetBytes and RequiredMaxRecordBytes before
-// choosing limits for the next attempt.
+// to retrieve RequiredMaxRecordBytes before choosing limits for the next attempt.
 type CompatibilityError = engine.CompatibilityError

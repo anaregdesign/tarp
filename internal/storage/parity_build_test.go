@@ -23,7 +23,7 @@ func TestParityBuildCoalescesWritesAndPreservesUnsafeDestination(t *testing.T) {
 					writes++
 				}
 			}}
-			cfg := Config{ValueCacheBudgetBytes: 4 << 20, MaxRecordBytes: 3 << 20, TargetSegmentBytes: 4 << 20, Handles: 1}
+			cfg := Config{MaxRecordBytes: 3 << 20, TargetSegmentBytes: 4 << 20, Handles: 1}
 			s, err := openTestStore(t, t.TempDir(), cfg, io)
 			if err != nil {
 				t.Fatal(err)

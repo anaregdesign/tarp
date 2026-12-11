@@ -672,15 +672,15 @@ type BackupFile struct {
 
 // Backup source settings are advisory; restore derives live minima by replay.
 type Backup struct {
-	UUID                                              [16]byte
-	LastUserSequence, CheckpointCutoffSequence        uint64
-	SourceValueCacheBudgetBytes, SourceMaxRecordBytes int64
-	Files                                             []BackupFile
+	UUID                                       [16]byte
+	LastUserSequence, CheckpointCutoffSequence uint64
+	SourceMaxRecordBytes                       int64
+	Files                                      []BackupFile
 }
 
 const (
-	backupSignature          = "TARPBKUP"
-	backupPrefixBytes        = 56
+	backupSignature          = "TARPBKP2"
+	backupPrefixBytes        = 48
 	backupFileFixedBytes     = 2 + 8 + sha256.Size
 	BackupManifestFixedBytes = metadataEnvelopeBytes + backupPrefixBytes
 )
@@ -691,7 +691,7 @@ func BackupManifestFileBytes(name string) int { return backupFileFixedBytes + le
 func EncodeBackup(b Backup) []byte {
 	p := make([]byte, backupPrefixBytes)
 	copy(p, b.UUID[:])
-	for i, n := range []uint64{b.LastUserSequence, b.CheckpointCutoffSequence, uint64(b.SourceValueCacheBudgetBytes), uint64(b.SourceMaxRecordBytes), uint64(len(b.Files))} {
+	for i, n := range []uint64{b.LastUserSequence, b.CheckpointCutoffSequence, uint64(b.SourceMaxRecordBytes), uint64(len(b.Files))} {
 		order.PutUint64(p[16+8*i:], n)
 	}
 	for _, f := range b.Files {
@@ -711,17 +711,16 @@ func DecodeBackup(b []byte) (Backup, error) {
 	if err != nil {
 		return result, err
 	}
-	if len(p) < backupPrefixBytes || order.Uint64(p[48:]) > uint64((len(p)-backupPrefixBytes)/43) {
+	if len(p) < backupPrefixBytes || order.Uint64(p[40:]) > uint64((len(p)-backupPrefixBytes)/43) {
 		return result, bad("backup count")
 	}
 	copy(result.UUID[:], p[:16])
 	result.LastUserSequence, result.CheckpointCutoffSequence = order.Uint64(p[16:]), order.Uint64(p[24:])
-	result.SourceValueCacheBudgetBytes = int64(order.Uint64(p[32:]))
-	result.SourceMaxRecordBytes = int64(order.Uint64(p[40:]))
-	if result.SourceValueCacheBudgetBytes < 0 || result.SourceMaxRecordBytes < 0 {
+	result.SourceMaxRecordBytes = int64(order.Uint64(p[32:]))
+	if result.SourceMaxRecordBytes < 0 {
 		return result, bad("backup source settings")
 	}
-	count := order.Uint64(p[48:])
+	count := order.Uint64(p[40:])
 	p = p[backupPrefixBytes:]
 	seen := make(map[string]bool)
 	for i := uint64(0); i < count; i++ {

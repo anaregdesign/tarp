@@ -45,12 +45,14 @@ type Options struct {
 	OpenValidation OpenValidation
 	// BTreeMemoryBudgetBytes sets the working-memory budget for IndexBTree,
 	// shared by the foreground index and its maintenance workspaces.
-	// Zero selects 128 MiB for the B+tree. A nonzero budget must be at least
-	// 1 MiB and is valid only with IndexBTree.
+	// Zero selects 128 MiB when CachePool is nil, or 8 MiB for the DB-local
+	// dirty write-back and descent budget when CachePool is non-nil. A nonzero
+	// budget must be at least 1 MiB and is valid only with IndexBTree.
 	BTreeMemoryBudgetBytes int64
-	// ValueCacheBudgetBytes sets the logical budget for the value LRU in
-	// either index mode. Each live key, value and its entry metadata must fit
-	// together within the budget. Zero selects 128 MiB.
+	// ValueCacheBudgetBytes sets the logical budget for the per-DB value LRU
+	// when CachePool is nil. Entries larger than the cache budget still succeed
+	// up to MaxRecordBytes and bypass cache insertion. Zero selects 128 MiB when
+	// CachePool is nil, and is ignored when CachePool is non-nil.
 	ValueCacheBudgetBytes int64
 	// MaxRecordBytes limits the encoded header, key and value of one record. Zero selects 1 MiB.
 	MaxRecordBytes int64
@@ -73,6 +75,9 @@ type Options struct {
 	// subsequent opens. It protects recovery and Close, not new writes.
 	// See the durability contract for provisioning and maintenance behavior.
 	RecoveryCapacity RecoveryCapacity
+	// CachePool shares clean immutable values and clean flushed B+tree pages
+	// across multiple DBs while keeping dirty B+tree pages strictly DB-local.
+	CachePool *CachePool
 }
 
 // RecoveryCapacity sets the maximum lifetime user sequence and the maximum
@@ -194,12 +199,9 @@ func (db *DB) ProtectParity(ctx context.Context) error {
 	return (*engine.DB)(db).ProtectParity(ctx)
 }
 
-// RestoreLimits bounds the logical value-cache charge and encoded size of each live
-// record in a restored image. Zero fields select the same defaults as Open.
+// RestoreLimits bounds the encoded size of each live record in a restored image.
+// Zero fields select the same defaults as Open.
 type RestoreLimits struct {
-	// ValueCacheBudgetBytes must cover the largest live entry's value-cache
-	// charge (key, value and entry metadata). Zero selects 128 MiB.
-	ValueCacheBudgetBytes int64
 	// MaxRecordBytes bounds the largest live encoded record, including its header. Zero selects 1 MiB.
 	MaxRecordBytes int64
 }
@@ -211,7 +213,7 @@ type RestoreRequest struct {
 	Source string
 	// Destination is the new database directory. Its parent must already exist.
 	Destination string
-	// Limits specifies the cache and record sizes to validate before publication.
+	// Limits specifies the record size limit to validate before publication.
 	Limits RestoreLimits
 }
 
@@ -232,8 +234,6 @@ type BackupInfo struct {
 	DatabaseID       [16]byte // Database UUID, shared by its backups and restored copies.
 	LastUserSequence uint64   // Last committed user sequence in the backup.
 	LiveKeys         uint64   // Number of keys present at LastUserSequence.
-	// LargestLiveCacheChargeBytes is the largest logical value-cache charge for one live entry.
-	LargestLiveCacheChargeBytes int64
 	// LargestLiveRecordBytes is the largest encoded live record, including its header.
 	LargestLiveRecordBytes int64
 }
@@ -245,8 +245,7 @@ type BackupInfo struct {
 // through errors.As.
 func (info BackupInfo) CheckLimits(limits RestoreLimits) error {
 	return engine.RestoreLimits(limits).Check(storage.LiveRecordSizes{
-		LargestLiveCacheChargeBytes: info.LargestLiveCacheChargeBytes,
-		LargestLiveRecordBytes:      info.LargestLiveRecordBytes,
+		LargestLiveRecordBytes: info.LargestLiveRecordBytes,
 	})
 }
 
@@ -270,11 +269,10 @@ func publicBackupInfo(info storage.BackupInfo, err error) (BackupInfo, error) {
 		return BackupInfo{}, err
 	}
 	return BackupInfo{
-		DatabaseID:                  info.DatabaseID,
-		LastUserSequence:            info.LastUserSequence,
-		LiveKeys:                    info.LiveKeys,
-		LargestLiveCacheChargeBytes: info.LargestLiveCacheChargeBytes,
-		LargestLiveRecordBytes:      info.LargestLiveRecordBytes,
+		DatabaseID:             info.DatabaseID,
+		LastUserSequence:       info.LastUserSequence,
+		LiveKeys:               info.LiveKeys,
+		LargestLiveRecordBytes: info.LargestLiveRecordBytes,
 	}, nil
 }
 

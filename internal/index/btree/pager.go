@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/anaregdesign/tarp/internal/cache"
 	"github.com/anaregdesign/tarp/internal/format"
 	"github.com/anaregdesign/tarp/internal/index"
 	"github.com/anaregdesign/tarp/internal/platform"
@@ -19,6 +20,13 @@ import (
 const MinBudget int64 = 256 << 10
 const DefaultBudget int64 = 8 << 20
 const pageCharge = pageSize + 192
+
+const (
+	_ uint = pageSize - cache.PageBytes
+	_ uint = cache.PageBytes - pageSize
+	_ uint = pageCharge - cache.PageCharge
+	_ uint = cache.PageCharge - pageCharge
+)
 
 // After bulk replay, an existing-key overwrite copies at most one path
 // without splitting or copying overflow keys. Allow rounding at the pager
@@ -154,6 +162,7 @@ type pager struct {
 	basePages                 uint64
 	dir                       string
 	openScratch               func() (platform.ScratchFile, error)
+	pool                      *cache.PoolPageSpace
 	capacity                  int
 	cache                     map[uint64]*list.Element
 	branches, ordinary        list.List
@@ -239,6 +248,9 @@ func (s *pager) cachePage(id uint64, p *page, owner uint64) error {
 		delete(s.cache, entry.id)
 		s.queue(entry.p).Remove(item)
 		s.stats.Evictions++
+		if s.pool != nil {
+			s.pool.Put(entry.id, (*[cache.PageBytes]byte)(entry.p))
+		}
 	}
 	s.cache[id] = s.queue(p).PushFront(cachedPage{id: id, p: p, owner: owner})
 	s.stats.CachePeakBytes = max(s.stats.CachePeakBytes, uint64(len(s.cache))*pageCharge)
@@ -280,6 +292,15 @@ func (s *pager) readLocked(id uint64, wantOverflow bool) (*page, error) {
 		}
 		s.queue(p).MoveToFront(item)
 		return p, nil
+	}
+	if s.pool != nil {
+		if raw, ok := s.pool.Get(id); ok {
+			p := (*page)(raw)
+			if wantOverflow && p[4] != overflow {
+				return nil, errPage
+			}
+			return p, nil
+		}
 	}
 	p := new(page)
 	var source io.ReaderAt
@@ -327,6 +348,10 @@ func (s *pager) readLocked(id uint64, wantOverflow bool) (*page, error) {
 	case overflow:
 		s.stats.OverflowReads++
 	}
+	if s.pool != nil {
+		s.pool.Put(id, (*[cache.PageBytes]byte)(p))
+		return p, nil
+	}
 	if err := s.cachePage(id, p, 0); err != nil {
 		return nil, err
 	}
@@ -346,6 +371,9 @@ func (s *pager) write(id uint64, p *page, owner uint64) error {
 	defer s.mu.Unlock()
 	if s.file == nil {
 		return os.ErrClosed
+	}
+	if s.pool != nil {
+		s.pool.Delete(id)
 	}
 	return s.cachePage(id, p, owner)
 }
@@ -384,6 +412,9 @@ func (s *pager) release(id uint64) error {
 	if e := s.cache[id]; e != nil {
 		s.queue(e.Value.(cachedPage).p).Remove(e)
 		delete(s.cache, id)
+	}
+	if s.pool != nil {
+		s.pool.Delete(id)
 	}
 	s.mu.Unlock()
 
@@ -425,11 +456,21 @@ func (s *pager) close() error {
 		err = errors.Join(err, s.freeFile.Close())
 		s.freeFile = nil
 	}
+	if s.pool != nil {
+		s.pool.Close()
+	}
 	s.cache = nil
 	s.branches.Init()
 	s.ordinary.Init()
 	s.overflows.Init()
 	return err
+}
+
+func (s *pager) dropCleanLocalLocked() {
+	clear(s.cache)
+	s.branches.Init()
+	s.ordinary.Init()
+	s.overflows.Init()
 }
 func (s *pager) metrics() index.Metrics {
 	s.mu.Lock()

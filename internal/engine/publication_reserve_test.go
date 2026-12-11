@@ -329,12 +329,11 @@ func TestCheckMixedReserveFitsIndependentBoundsWithoutConsumingPrefix(t *testing
 	}
 }
 
-func TestCheckMixedReserveUsesEffectiveValueCacheBudget(t *testing.T) {
+func TestCheckMixedReserveUsesMaxRecordBytesOnly(t *testing.T) {
 	dir, opts := reservedWriteFixtureWithPlan(t, storage.PublicationReserve{Batches: 2, BatchBytes: 512, BatchRecords: 6})
-	opts.ValueCacheBudgetBytes = 256
+	opts.ValueCacheBudgetBytes = 129
+	opts.MaxRecordBytes = 176
 	db := openReservedWriteFixture(t, dir, opts, nil)
-	// One record is limited by its cache charge, not by the selected DATA
-	// byte limit or MaxRecordBytes, even if a duplicate would fold it away.
 	shape := MixedReserveShape{Inputs: 2, EncodedBytes: 56, MaxKeyBytes: 8, MaxEntryPayloadBytes: 128}
 	if _, err := db.CheckMixedReserve(2, shape); err != nil {
 		t.Fatal(err)
@@ -342,8 +341,8 @@ func TestCheckMixedReserveUsesEffectiveValueCacheBudget(t *testing.T) {
 	shape.MaxEntryPayloadBytes++
 	_, err := db.CheckMixedReserve(2, shape)
 	var size *SizeError
-	if !errors.As(err, &size) || size.ValueCacheChargeBytes != 257 || size.RecordBytes >= uint64(opts.MaxRecordBytes) {
-		t.Fatalf("expected only the cache limit to refuse: %v", err)
+	if !errors.As(err, &size) || size.RecordBytes != 177 || size.MaxRecordBytes != opts.MaxRecordBytes {
+		t.Fatalf("expected MaxRecordBytes limit to refuse: %v", err)
 	}
 }
 
