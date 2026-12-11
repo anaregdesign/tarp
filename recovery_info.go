@@ -43,9 +43,6 @@ const (
 	// RecoveryFullValidation indicates Full Open used eager import or rebuilt
 	// its index from DATA for a layered checkpoint.
 	RecoveryFullValidation = engine.RecoveryFullValidation
-	// RecoveryProtectedReplay indicates Full Open rebuilt its B+tree from
-	// authoritative DATA using the protected recovery arena.
-	RecoveryProtectedReplay = engine.RecoveryProtectedReplay
 	// RecoveryEagerIndex indicates the selected backend uses eager import or
 	// rebuilds its index from DATA for a layered checkpoint.
 	RecoveryEagerIndex = engine.RecoveryEagerIndex

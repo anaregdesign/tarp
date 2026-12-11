@@ -45,25 +45,6 @@ func TestReadMissingSegmentPreservesPathErrorAndRecordOffset(t *testing.T) {
 	}
 }
 
-func TestRecoveryArenaIsNotAReclaimableDirectoryObject(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, ".tarp-recovery")
-	if err := os.WriteFile(path, []byte("protected allocation"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var listing directoryListing
-	if err := (&Store{}).inspectNames(t.Context(), entries, &listing); err != nil {
-		t.Fatal(err)
-	}
-	if len(listing.objects) != 0 {
-		t.Fatalf("arena is eligible for cleanup: %+v", listing.objects)
-	}
-}
-
 func TestOpenPreservesUnrecognizedFilesBeforeCleanup(t *testing.T) {
 	dir := t.TempDir()
 	cfg := Config{Handles: 1}

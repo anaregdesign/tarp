@@ -25,7 +25,6 @@ const (
 	RecoveryOptionLimits       = storage.RecoveryOptionLimits
 	RecoveryFullValidation     = storage.RecoveryFullValidation
 	RecoveryEagerIndex         = storage.RecoveryEagerIndex
-	RecoveryProtectedReplay    = storage.RecoveryProtectedReplay
 )
 
 func (db *DB) RecoveryInfo() RecoveryInfo { return db.store.RecoveryInfo() }

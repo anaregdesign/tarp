@@ -866,7 +866,7 @@ func TestOpenFinishesNewDatabasePublicationWhenCanceled(t *testing.T) {
 		return nil
 	}}
 	dir := filepath.Join(t.TempDir(), "new")
-	db, err := openDB(ctx, dir, testOptions(), false, false, storageIO, nil)
+	db, err := openDB(ctx, dir, testOptions(), false, storageIO, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -967,7 +967,7 @@ func TestOpenCancellationDuringCleanupSyncsUnlinksAndAllowsRetry(t *testing.T) {
 		}
 		return nil
 	}}
-	if failed, err := openDB(ctx, dir, opts, true, false, storageIO, nil); failed != nil || !errors.Is(err, context.Canceled) {
+	if failed, err := openDB(ctx, dir, opts, true, storageIO, nil); failed != nil || !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled cleanup: %v, %v", failed, err)
 	}
 	if unlinked != 1 || synced != 1 {

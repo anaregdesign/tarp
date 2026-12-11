@@ -37,10 +37,6 @@ func (db *DB) startMaintenance() {
 	// Each worker can notify the other. Initialize both sets of channels
 	// before either worker can send to an uninitialized receiver.
 	db.startCleaner()
-	if db.store.ProtectedRecovery() {
-		close(w.done)
-		return
-	}
 	catalogDone := make(chan struct{})
 	go func() {
 		defer close(catalogDone)
@@ -122,9 +118,6 @@ func (db *DB) ProtectParity(ctx context.Context) error {
 	}
 	if err := ctx.Err(); err != nil {
 		return operationError(op, "context", err)
-	}
-	if err := db.store.CheckReserveLayout(); err != nil {
-		return operationError(op, "admission", err)
 	}
 	db.writer.Lock()
 	if err := errors.Join(ctx.Err(), db.health()); err != nil {

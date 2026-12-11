@@ -34,8 +34,6 @@ type Config struct {
 	MaxRecordBytes, TargetSegmentBytes int64
 	Handles                            int
 	IndexedOpen                        bool
-	RecoveryCapacity                   RecoveryCapacity
-	RequireRecoveryEnrollment          bool
 }
 
 // LiveRecordSizes measures the largest encoded record among live keys.
@@ -152,12 +150,8 @@ type Store struct {
 	orderedSnapshot       bool // current snapshot prefix is globally key ordered
 	fences                fenceCache
 	cleanWorkspaceOnClose bool
-	recoveryArena         *platform.RecoveryArena
-	reserveEnrolled       bool // Immutable after successful Open.
 	// Created reports that this Open published the initial CURRENT.
 	Created bool
-	// EnrolledRecovery reports that this Open published limits for an existing database.
-	EnrolledRecovery bool
 	// IndexCheckpointValidated records a successful import or publication. A
 	// reusable checkpoint must also match the current catalog and user sequence.
 	IndexCheckpointValidated bool
@@ -251,17 +245,13 @@ func lockStore(ctx context.Context, dir string, cfg Config, existingOnly bool, f
 	// Only initialization may create LOCK. Restore publishes one with the
 	// frontier, and an initialized directory must retain that stable inode.
 	if _, err := os.Lstat(filepath.Join(absolute, "LOCK")); errors.Is(err, os.ErrNotExist) {
-		if err := checkUninitializedDir(absolute, existingOnly, cfg.RecoveryCapacity.Enabled()); err != nil {
+		if err := checkUninitializedDir(absolute, existingOnly); err != nil {
 			return nil, err
 		}
 	} else if err != nil {
 		return nil, err
 	}
-	lockDirectory := platform.Lock
-	if cfg.RequireRecoveryEnrollment {
-		lockDirectory = platform.LockExisting
-	}
-	lock, err := lockDirectory(absolute)
+	lock, err := platform.Lock(absolute)
 	if err != nil {
 		return nil, err
 	}
@@ -286,7 +276,6 @@ func lockStore(ctx context.Context, dir string, cfg Config, existingOnly bool, f
 // OpenIndexed constructs the backend under the directory lock. On success
 // the caller owns both objects and must close the backend before the store.
 func OpenIndexed(ctx context.Context, dir string, cfg Config, existingOnly bool, fs *IO, newIndex func(*Store) (index.Backend, error), load IndexImporter, fast ...FastIndexImporter) (_ *Store, _ index.Backend, result error) {
-	existingOnly = existingOnly || cfg.RequireRecoveryEnrollment
 	s, err := lockStore(ctx, dir, cfg, existingOnly, fs)
 	if err != nil {
 		return nil, nil, err
@@ -305,11 +294,20 @@ func OpenIndexed(ctx context.Context, dir string, cfg Config, existingOnly bool,
 		return nil, nil, err
 	}
 	var image *Image
-	hasArena := slices.ContainsFunc(entries, func(e os.DirEntry) bool { return e.Name() == recoveryArenaName })
-	fresh := len(entries) == 1 && entries[0].Name() == "LOCK" ||
-		hasArena && len(entries) == 2 && slices.ContainsFunc(entries, func(e os.DirEntry) bool { return e.Name() == "LOCK" })
+	fresh := len(entries) == 1 && entries[0].Name() == "LOCK"
 	var listing directoryListing
-	if !fresh {
+	if fresh {
+		if existingOnly {
+			return nil, nil, &os.PathError{Op: "open", Path: filepath.Join(s.Dir, "CURRENT"), Err: os.ErrNotExist}
+		}
+		if err := fs.SyncDir(filepath.Dir(s.Dir), "init.parent.sync"); err != nil {
+			return nil, nil, err
+		}
+		if err := s.initialize(); err != nil {
+			return nil, nil, err
+		}
+		s.Created = true
+	} else {
 		image, err = readImage(ctx, s.Dir)
 		if err != nil {
 			return nil, nil, err
@@ -318,30 +316,10 @@ func OpenIndexed(ctx context.Context, dir string, cfg Config, existingOnly bool,
 			image.openRead = s.IO.OpenRead
 		}
 		s.Current = image.Current
-		s.reserveEnrolled = s.Current.Reserve.Enabled()
 		s.nextID = max(s.nextID, image.Catalog.Index.ID)
-	} else if existingOnly {
-		return nil, nil, &os.PathError{Op: "open", Path: filepath.Join(s.Dir, "CURRENT"), Err: os.ErrNotExist}
-	}
-	if cfg.RequireRecoveryEnrollment && !s.Current.Recovery.Enabled() {
-		return nil, nil, fault("recovery.capacity", publication.NotApplied, false, ErrRecoveryEnrollmentRequired)
-	}
-	if err := s.openRecoveryArena(ctx, hasArena); err != nil {
-		return nil, nil, err
-	}
-	if !fresh {
 		if err := s.inspectNames(ctx, entries, &listing); err != nil {
 			return nil, nil, err
 		}
-	}
-	if fresh {
-		if err := fs.SyncDir(filepath.Dir(s.Dir), "init.parent.sync"); err != nil {
-			return nil, nil, err
-		}
-		if err := s.initialize(); err != nil {
-			return nil, nil, err
-		}
-		s.Created = true
 	}
 	// Until the DATA and limits pass validation, remove only a workspace
 	// created by this Open. An incompatible Open preserves prior remnants.
@@ -356,9 +334,7 @@ func OpenIndexed(ctx context.Context, dir string, cfg Config, existingOnly bool,
 		report.LastUserSequence = image.Current.LastUserSequence
 		checkpoint := image.Catalog.Index
 		report.CheckpointID, report.CoveredSequence = checkpoint.ID, checkpoint.CoveredSequence
-		if s.ProtectedRecovery() {
-			report.Reason = RecoveryProtectedReplay
-		} else if checkpoint.ID == 0 {
+		if checkpoint.ID == 0 {
 			report.Reason = RecoveryNoCheckpoint
 		} else {
 			report.Reason = RecoveryCheckpointUnusable
@@ -412,11 +388,6 @@ func OpenIndexed(ctx context.Context, dir string, cfg Config, existingOnly bool,
 		if err := s.recover(ctx, image, listing, keys); err != nil {
 			return nil, nil, err
 		}
-		if !cfg.RequireRecoveryEnrollment {
-			if err := s.enrollRecovery(); err != nil {
-				return nil, nil, err
-			}
-		}
 	}
 	s.recoveryInfo = report
 	return s, keys, nil
@@ -433,8 +404,6 @@ func (s *Store) recover(ctx context.Context, image *Image, listing directoryList
 		if !s.Config.IndexedOpen {
 			order = &snapshotOrderCheck{fences: &s.fences}
 		}
-		image.replayScratch = s.RecoveryScratch()
-		image.recoveryCapacity = s.Config.RecoveryCapacity
 		err = image.rebuildIndex(ctx, keys, order)
 	}
 	if err != nil {
@@ -465,12 +434,7 @@ func (s *Store) recover(ctx context.Context, image *Image, listing directoryList
 		return err
 	}
 	s.active = active
-	if s.ReservedPublicationEnabled() {
-		if err := s.verifyPublicationReserve(ctx); err != nil {
-			return err
-		}
-		s.Segments[s.Current.ActiveID].Size.Store(s.Current.ActiveCommittedEndOffset)
-	} else if s.Segments[s.Current.ActiveID].Size.Load() != s.Current.ActiveCommittedEndOffset {
+	if s.Segments[s.Current.ActiveID].Size.Load() != s.Current.ActiveCommittedEndOffset {
 		if err := s.IO.Do("recover.truncate", func() error { return s.active.Truncate(s.Current.ActiveCommittedEndOffset) }); err != nil {
 			return err
 		}
@@ -493,20 +457,13 @@ func (s *Store) recover(ctx context.Context, image *Image, listing directoryList
 
 // Only create-or-open may initialize an empty directory. A concurrent
 // initializer may have added LOCK since the caller's preflight.
-func checkUninitializedDir(dir string, existingOnly, protected bool) error {
+func checkUninitializedDir(dir string, existingOnly bool) error {
 	names, err := os.ReadDir(dir)
 	if err != nil {
 		return err
 	}
-	arenaOnly := len(names) == 1 && names[0].Name() == recoveryArenaName
-	if len(names) == 0 || arenaOnly {
+	if len(names) == 0 {
 		if !existingOnly {
-			if protected && !arenaOnly {
-				return fmt.Errorf("%w: missing %s", ErrRecoveryCapacity, recoveryArenaName)
-			}
-			if arenaOnly && !protected {
-				return fmt.Errorf("%w: %s requires Options.RecoveryCapacity", ErrRecoveryCapacity, recoveryArenaName)
-			}
 			return nil
 		}
 		return &os.PathError{Op: "open", Path: filepath.Join(dir, "CURRENT"), Err: os.ErrNotExist}
@@ -631,9 +588,6 @@ func (s *Store) Rotate() error {
 // selects the new segment, catalog and user sequence in one publication.
 // Explicit checkpoint sealing selects a header-only log at the old sequence.
 func (s *Store) rotate(initialRecords appendData, lastSequence uint64, healthy func() error) error {
-	if err := s.CheckReserveLayout(); err != nil {
-		return err
-	}
 	segment, fd, err := s.newLog(initialRecords)
 	if err != nil {
 		var prepare *prepareError
@@ -672,71 +626,6 @@ func (s *Store) rotate(initialRecords appendData, lastSequence uint64, healthy f
 	return nil
 }
 
-func (s *Store) rotateReserved(data appendData, candidate format.Frontier, healthy func() error) (result error) {
-	previous := s.Segments[s.Current.ActiveID]
-	entry, err := s.priorActiveLogEntry()
-	if err != nil {
-		return err
-	}
-	segment, err := s.reserveSegment(format.RawLogKind)
-	if err != nil {
-		return fault("rotation.identity", publication.NotApplied, false, err)
-	}
-	if data.prepare != nil {
-		if err := data.prepare(segment, format.SegmentHeaderBytes); err != nil {
-			s.nextID-- // No DATA file was created under this identity.
-			return err
-		}
-	}
-	fd, err := os.OpenFile(segment.Path, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
-	if err != nil {
-		return fault("rotation.segment", publication.NotApplied, false, err)
-	}
-	defer func() {
-		if s.active == fd {
-			return
-		}
-		result = errors.Join(result, fd.Close())
-		var failed *Fault
-		if errors.As(result, &failed) && failed.Outcome == publication.Unknown {
-			return
-		}
-		err := s.IO.Do("rotation.discard.data", func() error { return os.Remove(segment.Path) })
-		if err != nil && !errors.Is(err, os.ErrNotExist) {
-			s.retireData(segment)
-			result = errors.Join(result, err)
-		}
-		if err := s.IO.SyncDir(s.Dir, "rotation.discard.dirsync"); err != nil {
-			s.retireSyncPending = true
-			result = errors.Join(result, err)
-		}
-	}()
-	if err := segment.initializeFile(fd, s.Current.UUID, s.IO, "rotation.segment", data); err != nil {
-		return fault("rotation.segment", publication.NotApplied, false, err)
-	}
-	if err := healthy(); err != nil {
-		return fault("commit.health", publication.NotApplied, true, err)
-	}
-	catalog := s.Catalog
-	candidate.ActiveID, catalog.ActiveID = segment.ID, segment.ID
-	var inserted []format.CatalogEntry
-	if entry.ID != 0 {
-		inserted = []format.CatalogEntry{entry}
-	}
-	layout := &reservedLayout{ctx: context.Background(), active: fd}
-	if err := s.publishLogAppend(catalog, inserted, candidate, "rotation.", layout); err != nil {
-		return err
-	}
-	s.finishPriorActiveLog(previous, entry)
-	s.Segments[segment.ID] = segment
-	old := s.active
-	s.active = fd
-	if err := errors.Join(old.Close(), s.IO.Check("rotation.close:after")); err != nil {
-		return fault("rotation.close", publication.Committed, true, err)
-	}
-	return nil
-}
-
 // Entry holds caller-owned bytes for an append.
 type Entry struct {
 	Key, Value []byte
@@ -752,7 +641,7 @@ func (s *Store) checkSequence(count int) error {
 	if s.Current.LastUserSequence > math.MaxUint64-uint64(count) || s.Current.PublicationGeneration == math.MaxUint64 {
 		return fault("commit.sequence", publication.NotApplied, false, errors.New("storage: sequence or publication generation exhausted"))
 	}
-	return s.Config.RecoveryCapacity.checkSequence(s.Current.LastUserSequence + uint64(count))
+	return nil
 }
 
 func (s *Store) Append(kind uint8, key, value []byte, healthy func() error) (Location, error) {
@@ -762,9 +651,6 @@ func (s *Store) Append(kind uint8, key, value []byte, healthy func() error) (Loc
 // AppendPrepared supplies the final record location before the first DATA write.
 func (s *Store) AppendPrepared(kind uint8, key, value []byte, healthy func() error, prepare func(Location) error, attempt *commitstats.Attempt) (Location, error) {
 	if err := s.checkSequence(1); err != nil {
-		return Location{}, err
-	}
-	if err := s.Config.RecoveryCapacity.checkKeyBytes(len(key)); err != nil {
 		return Location{}, err
 	}
 	sequence := s.Current.LastUserSequence + 1
@@ -781,7 +667,7 @@ func (s *Store) AppendPrepared(kind uint8, key, value []byte, healthy func() err
 			return prepare(Location{Segment: f, RecordOffset: off, RecordBytes: int64(len(b)), ValueBytes: int64(len(value)), Sequence: sequence})
 		}
 	}
-	segment, offset, err := s.appendRecords(data, sequence, healthy, attempt, false)
+	segment, offset, err := s.appendRecords(data, sequence, healthy, attempt)
 	if err != nil {
 		return Location{}, err
 	}
@@ -799,23 +685,23 @@ func (s *Store) AppendBatchPrepared(kind uint8, entries []Entry, healthy func() 
 	return s.appendBatchRecords(len(entries), func(i int) MixedEntry {
 		entry := entries[i]
 		return MixedEntry{Kind: kind, Key: entry.Key, Value: entry.Value}
-	}, healthy, prepare, attempt, false)
+	}, healthy, prepare, attempt)
 }
 
 // AppendMixedBatchPrepared stages index changes at the locations used by a mixed append.
-func (s *Store) AppendMixedBatchPrepared(entries []MixedEntry, healthy func() error, prepare func(int, Location) error, attempt *commitstats.Attempt, reserved bool) ([]Location, error) {
+func (s *Store) AppendMixedBatchPrepared(entries []MixedEntry, healthy func() error, prepare func(int, Location) error, attempt *commitstats.Attempt) ([]Location, error) {
 	return s.appendBatchRecords(len(entries), func(i int) MixedEntry {
 		entry := entries[i]
 		if entry.Kind == format.Delete {
 			entry.Value = nil
 		}
 		return entry
-	}, healthy, prepare, attempt, reserved)
+	}, healthy, prepare, attempt)
 }
 
 // Resolve each validated record on demand so homogeneous and mixed batches use
 // the same encoding and publication path without copying the input slice.
-func (s *Store) appendBatchRecords(count int, recordAt func(int) MixedEntry, healthy func() error, prepare func(int, Location) error, attempt *commitstats.Attempt, reserved bool) ([]Location, error) {
+func (s *Store) appendBatchRecords(count int, recordAt func(int) MixedEntry, healthy func() error, prepare func(int, Location) error, attempt *commitstats.Attempt) ([]Location, error) {
 	if count == 0 {
 		return nil, nil
 	}
@@ -826,9 +712,6 @@ func (s *Store) appendBatchRecords(count int, recordAt func(int) MixedEntry, hea
 	var size int64
 	for i := range count {
 		e := recordAt(i)
-		if err := s.Config.RecoveryCapacity.checkKeyBytes(len(e.Key)); err != nil {
-			return nil, err
-		}
 		n := entrysize.RecordBytes(int64(len(e.Key)), int64(len(e.Value)))
 		locations[i] = Location{RecordOffset: size, RecordBytes: n, ValueBytes: int64(len(e.Value)), Sequence: s.Current.LastUserSequence + uint64(i) + 1}
 		size += n
@@ -861,7 +744,7 @@ func (s *Store) appendBatchRecords(count int, recordAt func(int) MixedEntry, hea
 			return nil
 		}
 	}
-	segment, offset, err := s.appendRecords(data, locations[len(locations)-1].Sequence, healthy, attempt, reserved)
+	segment, offset, err := s.appendRecords(data, locations[len(locations)-1].Sequence, healthy, attempt)
 	if err != nil {
 		return nil, err
 	}
@@ -884,35 +767,16 @@ type appendData struct {
 	writeAt func(*os.File, int64, hash.Hash) error
 }
 
-func (s *Store) appendRecords(data appendData, lastSequence uint64, healthy func() error, attempt *commitstats.Attempt, reserved bool) (*DataSegment, int64, error) {
+func (s *Store) appendRecords(data appendData, lastSequence uint64, healthy func() error, attempt *commitstats.Attempt) (*DataSegment, int64, error) {
 	defer attempt.Stop()
 	offset := s.Current.ActiveCommittedEndOffset
-	candidate := s.Current
-	if reserved || candidate.Reserve.Enabled() {
-		var rotate bool
-		var err error
-		candidate, rotate, err = s.planReservedAppend(data.size, lastSequence, reserved)
-		if err != nil {
-			return nil, 0, err
-		}
-		if rotate {
-			attempt.SetPath(commitstats.RotationPath)
-			attempt.Begin(commitstats.Rotation)
-			if err := s.rotateReserved(data, candidate, healthy); err != nil {
-				return nil, 0, err
-			}
-			return s.Segments[s.Current.ActiveID], format.SegmentHeaderBytes, nil
-		}
-	} else if offset > format.SegmentHeaderBytes && offset > s.Config.TargetSegmentBytes-data.size {
+	if offset > format.SegmentHeaderBytes && offset > s.Config.TargetSegmentBytes-data.size {
 		attempt.SetPath(commitstats.RotationPath)
 		attempt.Begin(commitstats.Rotation)
 		if err := s.rotate(data, lastSequence, healthy); err != nil {
 			return nil, 0, err
 		}
 		return s.Segments[s.Current.ActiveID], format.SegmentHeaderBytes, nil
-	} else {
-		candidate.PublicationGeneration++
-		candidate.LastUserSequence, candidate.ActiveCommittedEndOffset = lastSequence, offset+data.size
 	}
 	attempt.SetPath(commitstats.AppendPath)
 	if data.prepare != nil {
@@ -932,17 +796,10 @@ func (s *Store) appendRecords(data appendData, lastSequence uint64, healthy func
 		return nil, 0, fault("commit.health", publication.NotApplied, true, err)
 	}
 	attempt.Begin(commitstats.CurrentPublication)
-	var err error
-	if candidate.Reserve.Enabled() {
-		actor := ""
-		if reserved {
-			actor = "reserved."
-		}
-		err = s.publishReserved(candidate, actor)
-	} else {
-		err = s.publish(candidate)
-	}
-	if err != nil {
+	candidate := s.Current
+	candidate.PublicationGeneration++
+	candidate.LastUserSequence, candidate.ActiveCommittedEndOffset = lastSequence, offset+data.size
+	if err := s.publish(candidate); err != nil {
 		return nil, 0, err
 	}
 	segment := s.Segments[s.Current.ActiveID]
@@ -1034,32 +891,13 @@ func (s *Store) inspectNames(ctx context.Context, entries []os.DirEntry, listing
 			}
 			continue
 		}
-		if s.Current.Recovery.Enabled() && (name == reservedSelectorName || name == reservedScratchName) {
-			if s.Current.Reserve.Enabled() {
-				continue // Verified separately as part of the selected provision.
-			}
-			if e.Type().IsRegular() {
-				if listing != nil {
-					listing.objects = append(listing.objects, directoryObject{entry: e, kind: name})
-				}
-				continue
-			}
-		}
-		kind, rest, _ := strings.Cut(name, "-")
-		if kind == "INDEX" && (s.ProtectedRecovery() || s.Current.Recovery.Enabled()) {
-			// Keep the IDs reserved without opening or retiring optional
-			// INDEX objects or needing to discover their ancestors.
-			if id, ok := parseObjectID(rest, uuidPrefix); ok {
-				s.nextID = max(s.nextID, id)
-				continue
-			}
-		}
 		if !e.Type().IsRegular() {
 			return fmt.Errorf("%w: non-regular engine object %s", ErrCorrupt, name)
 		}
-		if name == "LOCK" || name == "CURRENT" || name == recoveryArenaName {
+		if name == "LOCK" || name == "CURRENT" {
 			continue
 		}
+		kind, rest, _ := strings.Cut(name, "-")
 		var id uint64
 		switch kind {
 		case "DATA", "MANIFEST", "INDEX", "PARITY":
@@ -1143,10 +981,6 @@ func (s *Store) cleanupValidated(ctx context.Context, objects []directoryObject)
 			}
 		case ".tarp-current":
 			// Only owned temporary files were included in the listing.
-		case reservedSelectorName, reservedScratchName:
-			if s.Current.Reserve.Enabled() {
-				continue
-			}
 		default:
 			continue
 		}
@@ -1193,10 +1027,6 @@ func (s *Store) Close() error {
 		s.active = nil
 	}
 	if s.lock != nil {
-		if s.recoveryArena != nil {
-			err = errors.Join(err, s.recoveryArena.Close())
-			s.recoveryArena = nil
-		}
 		if s.cleanWorkspaceOnClose {
 			err = errors.Join(err, s.cleanWorkspace())
 		}

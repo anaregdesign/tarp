@@ -1,7 +1,6 @@
 package storage
 
 import (
-	"context"
 	"crypto/sha256"
 	"errors"
 	"fmt"
@@ -10,7 +9,6 @@ import (
 	"path/filepath"
 
 	"github.com/anaregdesign/tarp/internal/format"
-	"github.com/anaregdesign/tarp/internal/platform"
 	"github.com/anaregdesign/tarp/internal/publication"
 )
 
@@ -23,7 +21,7 @@ var errCatalogChanged = errors.New("storage: catalog changed while preparing cle
 func (s *Store) publishCatalogFor(catalog format.Catalog, candidate format.Frontier, actor string, offGate func(func() error) error) (result error) {
 	entries := CatalogEntries{catalogFromSlice(catalog.Entries)}
 	catalog.Entries = nil
-	return s.publishCatalogBase(catalog, entries, candidate, actor, offGate, nil)
+	return s.publishCatalogBase(catalog, entries, candidate, actor, offGate)
 }
 
 const rebaseCatalogAt = 128
@@ -38,11 +36,10 @@ func (s *Store) CatalogEditBytes() uint64 {
 
 // StagedCatalogBytes bounds metadata for a staged append at the current cut.
 func (s *Store) StagedCatalogBytes() uint64 {
-	selector := uint64(s.Current.EncodedBytes())
 	if len(s.catalogChain) > maxCatalogEdits {
-		return format.CatalogEncodedBytes(s.catalogEntries.Len()+format.MaxStagedCatalogEntries) + selector
+		return format.CatalogEncodedBytes(s.catalogEntries.Len()+format.MaxStagedCatalogEntries) + format.FrontierBytes
 	}
-	return format.MaxStagedCatalogEditBytes + selector
+	return format.MaxStagedCatalogEditBytes + format.FrontierBytes
 }
 
 func (s *Store) NeedsCatalogRebase() bool { return len(s.catalogChain) > rebaseCatalogAt }
@@ -55,15 +52,15 @@ func (s *Store) RebaseCatalog(offGate func(func() error) error) error {
 	}
 	candidate := s.Current
 	candidate.PublicationGeneration++
-	err := s.publishCatalogBase(s.Catalog, s.catalogEntries, candidate, "catalog-rebase.", offGate, nil)
+	err := s.publishCatalogBase(s.Catalog, s.catalogEntries, candidate, "catalog-rebase.", offGate)
 	if err == errCatalogChanged {
 		return nil
 	}
 	return err
 }
 
-func (s *Store) publishCatalogBase(catalog format.Catalog, entries CatalogEntries, candidate format.Frontier, actor string, offGate func(func() error) error, layout *reservedLayout) error {
-	return s.publishCatalogObject(catalog, entries, candidate, actor, offGate, layout, false, func() []byte {
+func (s *Store) publishCatalogBase(catalog format.Catalog, entries CatalogEntries, candidate format.Frontier, actor string, offGate func(func() error) error) error {
+	return s.publishCatalogObject(catalog, entries, candidate, actor, offGate, false, func() []byte {
 		materialized := catalog
 		materialized.Entries = entries.Slice(0, entries.Len())
 		return format.EncodeCatalog(materialized)
@@ -76,12 +73,12 @@ func (s *Store) publishCatalogEdit(catalog format.Catalog, start, remove int, in
 	// Keep recovery bounded even if foreground rotations continually supersede
 	// background rebasing or the background worker could not write its base.
 	if len(s.catalogChain) > maxCatalogEdits {
-		return s.publishCatalogBase(catalog, entries, candidate, actor, offGate, nil)
+		return s.publishCatalogBase(catalog, entries, candidate, actor, offGate)
 	}
 	edit := format.CatalogEdit{PreviousID: s.Current.ManifestID, PreviousDigest: s.Current.ManifestDigest,
 		Start: start, Remove: remove, Catalog: catalog}
 	edit.Catalog.Entries = inserted
-	return s.publishCatalogObject(catalog, entries, candidate, actor, offGate, nil, true, func() []byte {
+	return s.publishCatalogObject(catalog, entries, candidate, actor, offGate, true, func() []byte {
 		return format.EncodeCatalogEdit(edit)
 	})
 }
@@ -90,18 +87,12 @@ func (s *Store) publishCatalogMetadata(catalog format.Catalog, candidate format.
 	return s.publishCatalogEdit(catalog, s.catalogEntries.Len(), 0, nil, candidate, actor, nil)
 }
 
-func (s *Store) publishLogAppend(catalog format.Catalog, inserted []format.CatalogEntry, candidate format.Frontier, actor string, layout *reservedLayout) (result error) {
-	defer func() {
-		var failure *Fault
-		if errors.As(result, &failure) && failure.Outcome == publication.NotApplied {
-			// Only unselected DATA and metadata were written.
-			failure.Unsafe = false
-		}
-	}()
+func (s *Store) publishStagedCatalogAppend(catalog format.Catalog, inserted []format.CatalogEntry, candidate format.Frontier) error {
+	const actor = "staged."
 	start := s.catalogEntries.Len()
 	entries := s.catalogEntries.splice(start, 0, inserted)
 	if len(s.catalogChain) > maxCatalogEdits {
-		return s.publishCatalogBase(catalog, entries, candidate, actor, nil, layout)
+		return s.publishCatalogBase(catalog, entries, candidate, actor, nil)
 	}
 	editCatalog := catalog
 	editCatalog.Entries = inserted
@@ -109,24 +100,12 @@ func (s *Store) publishLogAppend(catalog format.Catalog, inserted []format.Catal
 		PreviousID: s.Current.ManifestID, PreviousDigest: s.Current.ManifestDigest,
 		Start: start, Catalog: editCatalog, StagedAppend: true,
 	}
-	return s.publishCatalogObject(catalog, entries, candidate, actor, nil, layout, true, func() []byte {
+	return s.publishCatalogObject(catalog, entries, candidate, actor, nil, true, func() []byte {
 		return format.EncodeCatalogEdit(edit)
 	})
 }
 
-func (s *Store) publishCatalogObject(catalog format.Catalog, entries CatalogEntries, candidate format.Frontier, actor string, offGate func(func() error) error, layout *reservedLayout, incremental bool, encode func() []byte) (result error) {
-	if layout != nil {
-		if !s.ReservedPublicationEnabled() || offGate != nil {
-			return reserveRefusal("reserved layout requires uninterrupted writer ownership")
-		}
-		var err error
-		candidate, err = s.prepareReservedLayout(layout.ctx, candidate, layout.active, actor+"reserve.data")
-		if err != nil {
-			return err
-		}
-	} else if err := s.CheckReserveLayout(); err != nil {
-		return err
-	}
+func (s *Store) publishCatalogObject(catalog format.Catalog, entries CatalogEntries, candidate format.Frontier, actor string, offGate func(func() error) error, incremental bool, encode func() []byte) (result error) {
 	id, err := s.allocateID()
 	if err != nil {
 		return fault("catalog.identity", publication.NotApplied, false, err)
@@ -195,17 +174,8 @@ func (s *Store) publishCatalogObject(catalog format.Catalog, entries CatalogEntr
 		return err
 	}
 	candidate.ManifestID, candidate.ManifestDigest = id, digest
-	if layout != nil {
-		if err := layout.ctx.Err(); err != nil {
-			return err
-		}
-		if err := s.publishReserved(candidate, actor); err != nil {
-			return err
-		}
-	} else {
-		if err := s.publishFor(candidate, actor); err != nil {
-			return err
-		}
+	if err := s.publishFor(candidate, actor); err != nil {
+		return err
 	}
 	if !incremental {
 		for _, previous := range s.catalogChain {
@@ -237,16 +207,6 @@ func (s *Store) publish(candidate format.Frontier) error {
 }
 
 func (s *Store) publishFor(candidate format.Frontier, actor string) (result error) {
-	if err := s.CheckReserveLayout(); err != nil {
-		return err
-	}
-	if err := s.checkRecoveryLimits(); err != nil {
-		return err
-	}
-	if err := s.Config.RecoveryCapacity.checkSequence(candidate.LastUserSequence); err != nil {
-		return err
-	}
-	candidate.Recovery = s.Config.RecoveryCapacity.limits()
 	pattern := fmt.Sprintf(".tarp-current-%x-*.tmp", s.Current.UUID)
 	f, err := os.CreateTemp(s.Dir, pattern)
 	if err != nil {
@@ -270,12 +230,6 @@ func (s *Store) publishFor(candidate format.Frontier, actor string) (result erro
 	}
 	if err := s.IO.Sync(f, actor+"current.sync"); err != nil {
 		return fault("current.sync", publication.NotApplied, true, err)
-	}
-	// Only first enrollment may allocate a selector for a reserved frontier.
-	if candidate.Reserve.Enabled() {
-		if err := platform.VerifyInitializedFile(context.Background(), f, format.ReservedFrontierBytes); err != nil {
-			return fault("current.provision", publication.NotApplied, true, fmt.Errorf("%w: %w", ErrPublicationReserve, err))
-		}
 	}
 	if err := f.Close(); err != nil {
 		closed = true

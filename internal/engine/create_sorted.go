@@ -54,9 +54,6 @@ func CreateSortedWithHooks(
 	if opts.IndexMode != IndexBTree {
 		return nil, operationError(createSortedOp, "options", fmt.Errorf("%w: CreateSorted requires IndexBTree", ErrInvalidOptions))
 	}
-	if opts.RecoveryCapacity.Enabled() {
-		return nil, operationError(createSortedOp, "options", fmt.Errorf("%w: CreateSorted does not enroll RecoveryCapacity", ErrInvalidOptions))
-	}
 
 	cfg := storage.Config{
 		MaxRecordBytes:     opts.MaxRecordBytes,
@@ -114,7 +111,7 @@ func CreateSortedWithHooks(
 	openOpts := opts
 	openOpts.OpenValidation = Indexed
 	openCtx := context.WithoutCancel(ctx)
-	s, keys, err := openStore(openCtx, img.Dir, openOpts, true, fs, false)
+	s, keys, err := openStore(openCtx, img.Dir, openOpts, true, fs)
 	if err != nil {
 		return nil, &OpError{Operation: createSortedOp, Phase: "open", Outcome: Committed, Err: publicCause(err)}
 	}

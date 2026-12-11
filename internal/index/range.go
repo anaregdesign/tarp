@@ -91,30 +91,3 @@ func (v ScanView) Walk(yield func(string, Address) bool) error {
 		return v.All(yield)
 	}
 }
-
-// AdmittedKeyRange can admit the key's size before reconstructing it. Yield
-// receives its independently owned bytes after the index read has released
-// its workspace.
-type AdmittedKeyRange interface {
-	RangeKeysWithAdmission(ctx context.Context, lower, upper string, reverse bool, admit func(int) error, yield func([]byte) bool) error
-}
-
-// WalkAdmittedKeys visits ordered keys. The bounded index reconstructs only
-// admitted keys. The memory index already owns immutable key strings, so it
-// checks admission before copying a result from its captured view.
-func (v ScanView) WalkAdmittedKeys(ctx context.Context, admit func(int) error, yield func([]byte) bool) error {
-	if ordered, ok := v.Snapshot.(AdmittedKeyRange); ok {
-		return ordered.RangeKeysWithAdmission(ctx, v.Lower, v.Upper, v.order == descending, admit, yield)
-	}
-	var refused error
-	err := v.Walk(func(key string, _ Address) bool {
-		if refused = admit(len(key)); refused != nil {
-			return false
-		}
-		return yield([]byte(key)[:len(key):len(key)])
-	})
-	if refused != nil {
-		return refused
-	}
-	return err
-}

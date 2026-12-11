@@ -34,7 +34,7 @@ func (db *DB) ScanRange(ctx context.Context, lower, upper []byte, reverse bool) 
 
 func (db *DB) scanEntries(ctx context.Context, snapshot *Snapshot, query index.Scan) iter.Seq2[Entry, error] {
 	return func(yield func(Entry, error) bool) {
-		err := db.walkSnapshot(ctx, snapshot, query, "scan", nil, func(k, value []byte) bool {
+		err := db.walkSnapshot(ctx, snapshot, query, "scan", func(k, value []byte) bool {
 			return yield(Entry{Key: k, Value: value}, nil)
 		})
 		if err != nil {
@@ -76,7 +76,7 @@ func (db *DB) captureScan(ctx context.Context, snapshot *Snapshot, query index.S
 
 // walkSnapshot uses an existing snapshot or captures a fresh view for the
 // iteration. No DB lock or admission is held while yielding to the caller.
-func (db *DB) walkSnapshot(ctx context.Context, snapshot *Snapshot, query index.Scan, op string, admit func(int) error, yield func([]byte, []byte) bool) error {
+func (db *DB) walkSnapshot(ctx context.Context, snapshot *Snapshot, query index.Scan, op string, yield func([]byte, []byte) bool) error {
 	if snapshot != nil {
 		if err := snapshot.acquire(); err != nil {
 			return err
@@ -99,7 +99,7 @@ func (db *DB) walkSnapshot(ctx context.Context, snapshot *Snapshot, query index.
 	var result error
 	var stopped bool
 	var copies *prefixKeyCopies
-	if admit == nil && query.Bounds != (index.Bounds{}) {
+	if query.Bounds != (index.Bounds{}) {
 		copies = new(prefixKeyCopies)
 	}
 	visit := func(k string, a index.Address) bool {
@@ -125,26 +125,7 @@ func (db *DB) walkSnapshot(ctx context.Context, snapshot *Snapshot, query index.
 		stopped = !yield(key, value)
 		return !stopped
 	}
-	if admit == nil {
-		err = view.Walk(visit)
-	} else {
-		err = view.WalkAdmittedKeys(ctx, func(bytes int) error {
-			if result = db.scanStatus(ctx, snapshot, op); result != nil {
-				return result
-			}
-			if result = admit(bytes); result != nil {
-				return result
-			}
-			result = db.scanStatus(ctx, snapshot, op)
-			return result
-		}, func(key []byte) bool {
-			if result = db.scanStatus(ctx, snapshot, op); result != nil {
-				return false
-			}
-			stopped = !yield(key, nil)
-			return !stopped
-		})
-	}
+	err = view.Walk(visit)
 	if result != nil {
 		return result
 	}

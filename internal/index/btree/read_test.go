@@ -410,30 +410,6 @@ func TestRangeDescSeeksAcrossMultiLevelBranchesAndOverflowKeys(t *testing.T) {
 		if !slices.Equal(gotKeys, wantKeys) || !slices.Equal(gotAddrs, wantAddrs) {
 			t.Fatalf("bound %d [%q, %q): got %d keys, want %d", idx, lower, upper, len(gotKeys), len(wantKeys))
 		}
-		for _, reverse := range []bool{true, false} {
-			count := 0
-			wantAt := func(i int) string {
-				if !reverse {
-					i = len(wantKeys) - i - 1
-				}
-				return wantKeys[i]
-			}
-			err := v.RangeKeysWithAdmission(t.Context(), lower, upper, reverse, func(size int) error {
-				if count >= len(wantKeys) || size != len(wantAt(count)) {
-					t.Fatalf("bound %d reverse=%t: unexpected size %d at key %d", idx, reverse, size, count)
-				}
-				return nil
-			}, func(key []byte) bool {
-				if string(key) != wantAt(count) {
-					t.Fatalf("bound %d reverse=%t: incorrect key at %d", idx, reverse, count)
-				}
-				count++
-				return true
-			})
-			if err != nil || count != len(wantKeys) {
-				t.Fatalf("admitted bound %d reverse=%t: got %d keys and %v, want %d keys", idx, reverse, count, err, len(wantKeys))
-			}
-		}
 	}
 
 	// Verify early break and close-inside-callback semantics.

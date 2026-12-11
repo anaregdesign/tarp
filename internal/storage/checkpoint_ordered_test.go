@@ -72,7 +72,7 @@ func TestCopyByKeyCarriesUnchangedRangeAfterInteriorInsertAndDelete(t *testing.T
 		if err := cp.Protect(t.Context()); err != nil {
 			t.Fatal(err)
 		}
-		if err := cp.Install(t.Context()); err != nil {
+		if err := cp.Install(); err != nil {
 			t.Fatal(err)
 		}
 		capture.Release()
@@ -144,7 +144,7 @@ func TestCopyByKeyStreamsOversizedWinnerAndRetriesInsufficientStaging(t *testing
 			if err := cp.Protect(t.Context()); err != nil {
 				t.Fatal(err)
 			}
-			if err := cp.Install(t.Context()); err != nil {
+			if err := cp.Install(); err != nil {
 				t.Fatal(err)
 			}
 			var got []string

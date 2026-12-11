@@ -71,11 +71,6 @@ func (db *DB) startCleaner() {
 	w.gate <- struct{}{}
 	w.cancel = cancel
 	w.done = make(chan struct{})
-	if db.store.ProtectedRecovery() {
-		w.status.DeferredReason = "protected recovery"
-		close(w.done)
-		return
-	}
 	db.store.DamageChanged = func(segment *storage.DataSegment) {
 		w.damageMu.Lock()
 		if w.damage == nil {

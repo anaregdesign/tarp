@@ -200,9 +200,9 @@ func (b PreparedBatch) apply(attempt *commitstats.Attempt) error {
 	if len(records) == 0 {
 		return nil
 	}
-	before := db.lockMutation(attempt, false)
+	previousActive := db.lockMutation(attempt)
 	invalidatedSealed := false
-	defer func() { db.unlockMutation(before, invalidatedSealed) }()
+	defer func() { db.unlockMutation(previousActive, invalidatedSealed) }()
 	defer attempt.Stop()
 	if err := db.health(); err != nil {
 		return err
@@ -266,6 +266,6 @@ func (b PreparedBatch) apply(attempt *commitstats.Attempt) error {
 			invalidatedSealed = true
 		}
 	}
-	db.countWriteCommit(uint64(db.store.CatalogEntries().Len() - before.sealed))
+	db.countWriteCommit(previousActive)
 	return nil
 }

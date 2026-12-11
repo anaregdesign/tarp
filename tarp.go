@@ -18,8 +18,7 @@ type IndexMode = engine.IndexMode
 
 const (
 	// IndexBTree is the zero value. It keeps DATA record addresses in B+tree
-	// pages. Outside the protected recovery profile, a clean Close persists
-	// or reuses an index checkpoint.
+	// pages. A clean Close persists or reuses an index checkpoint.
 	IndexBTree = engine.IndexBTree
 	// IndexMemory keeps all key locations in memory.
 	IndexMemory = engine.IndexMemory
@@ -70,20 +69,10 @@ type Options struct {
 	MaxBatchGetValueBytes int64
 	// CommitTelemetry collects bounded foreground commit phase timings for CommitStats.
 	CommitTelemetry bool
-	// RecoveryCapacity enrolls a Full, IndexBTree database with a fully written
-	// .tarp-recovery file on supported Linux ext4. Supply the same limits on
-	// subsequent opens. It protects recovery and Close, not new writes.
-	// See the durability contract for provisioning and maintenance behavior.
-	RecoveryCapacity RecoveryCapacity
 	// CachePool shares clean immutable values and clean flushed B+tree pages
 	// across multiple DBs while keeping dirty B+tree pages strictly DB-local.
 	CachePool *CachePool
 }
-
-// RecoveryCapacity sets the maximum lifetime user sequence and the maximum
-// encoded key length eligible for capacity-protected Full replay. ArenaBytes
-// returns the minimum provisioned arena length for the two bounds.
-type RecoveryCapacity = storage.RecoveryCapacity
 
 // RestoreLimits returns the limits used to verify live records for restore.
 func (o Options) RestoreLimits() RestoreLimits {
@@ -114,25 +103,6 @@ func OpenContext(ctx context.Context, dir string, opts Options) (*DB, error) {
 // returns an error matching [ErrBackupDirectory].
 func OpenExisting(ctx context.Context, dir string, opts Options) (*DB, error) {
 	db, err := engine.OpenContext(ctx, dir, engine.Options(opts), true)
-	return (*DB)(db), err
-}
-
-// OpenEnrolledFull reopens an existing database under its original directory
-// lock. It requires [Full], [IndexBTree], matching nonzero RecoveryCapacity
-// limits already selected in CURRENT, and their initialized ext4 arena. It
-// uses the selected provision for Full replay without ordinary scratch,
-// creating a database, enrolling it, or publishing a new CURRENT.
-//
-// The context controls recovery, not the lifetime of the returned DB. Call
-// [DB.Close] to release the directory. As with other protected Full opens,
-// recovery may trim uncommitted DATA or retire unreachable files, and Close
-// does not publish an INDEX checkpoint or parity. This is not a read-only
-// handle and does not provide any new write capacity.
-//
-// A missing database matches fs.ErrNotExist. Missing or mismatched enrollment
-// and deficient recovery backing match [ErrRecoveryCapacity].
-func OpenEnrolledFull(ctx context.Context, dir string, opts Options) (*DB, error) {
-	db, err := engine.OpenEnrolledFull(ctx, dir, engine.Options(opts))
 	return (*DB)(db), err
 }
 
@@ -303,9 +273,7 @@ type CompactOption struct {
 }
 
 // WithKeyOrder writes the retained snapshot records in encoded-key order.
-// Without a publication reserve, concurrent writes after the checkpoint
-// cutoff form the next log suffix. With a reserve, the ordered checkpoint
-// refuses if a concurrent write changes the captured frontier.
+// Concurrent writes after the checkpoint cutoff form the next log suffix.
 // On the same handle, later ordered calls reuse unchanged snapshot segments.
 // A healthy ordered checkpoint with no later writes or pending cleanup is a no-op.
 func WithKeyOrder() CompactOption {

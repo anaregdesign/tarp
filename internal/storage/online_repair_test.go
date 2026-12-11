@@ -481,7 +481,7 @@ func TestReadRepairsFreshlyInstalledCompactionOutput(t *testing.T) {
 				if err := work.Protect(t.Context()); err != nil {
 					t.Fatal(err)
 				}
-				if err := work.Install(t.Context()); err != nil {
+				if err := work.Install(); err != nil {
 					t.Fatal(err)
 				}
 			} else {
