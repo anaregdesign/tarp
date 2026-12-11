@@ -306,7 +306,8 @@ func (db *DB) AutoCompactionStatus() AutoCompactionStatus {
 
 // Close rejects new calls and waits for admitted operations before releasing
 // directory ownership. A healthy B+tree handle persists or reuses an index
-// checkpoint. Concurrent or repeated calls return the same result.
+// checkpoint. It releases any unused [PreparedBackup]. Concurrent or
+// repeated calls return the same result.
 func (db *DB) Close() error {
 	return (*engine.DB)(db).Close()
 }

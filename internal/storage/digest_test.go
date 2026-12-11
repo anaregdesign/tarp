@@ -81,7 +81,11 @@ func TestSealedDigestRejectsSubstitutionBeforeMaintenancePublication(t *testing.
 		t.Fatal(err)
 	}
 	destination := filepath.Join(t.TempDir(), "backup")
-	if err := Backup(t.Context(), capture, cfg, store.IO, destination, nil, newBackupTestIndex, nil); !errors.Is(err, ErrCorrupt) {
+	image, err := NewBackupImage(t.Context(), capture, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := image.CopyTo(t.Context(), store.IO, destination, nil, newBackupTestIndex, nil); !errors.Is(err, ErrCorrupt) {
 		t.Fatalf("backup: %v", err)
 	}
 	if _, err := os.Stat(destination); !errors.Is(err, os.ErrNotExist) {

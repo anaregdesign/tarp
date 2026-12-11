@@ -28,56 +28,148 @@ func (db *DB) backupImage(ctx context.Context, destination string, inspect func(
 		return err
 	}
 	defer db.done()
+	b, err := db.prepareBackup(ctx, inspect != nil)
+	if err != nil {
+		return err
+	}
+	defer b.release()
+	return b.copyTo(ctx, destination, inspect)
+}
+
+// PreparedBackup owns one frozen native backup cut.
+type PreparedBackup struct {
+	db           *DB
+	capture      *storage.Capture
+	image        *storage.BackupImage
+	snapshot     *Snapshot
+	encodedBytes uint64
+	copying      bool // guarded by db.life
+}
+
+func (db *DB) PrepareBackup(ctx context.Context) (*PreparedBackup, error) {
+	if err := db.admit(); err != nil {
+		return nil, err
+	}
+	defer db.done()
+	return db.prepareBackup(ctx, true)
+}
+
+// The caller remains admitted until preparation is finished, even if Close
+// starts while the writer gate or image metadata is being captured.
+func (db *DB) prepareBackup(ctx context.Context, withSnapshot bool) (*PreparedBackup, error) {
 	if ctx == nil {
-		return validContextError("backup")
+		return nil, validContextError("backup")
 	}
 	if err := ctx.Err(); err != nil {
-		return operationError("backup", "context", err)
+		return nil, operationError("backup", "context", err)
 	}
-	if !db.backup.CompareAndSwap(false, true) {
-		return ErrBusy
+	b := &PreparedBackup{db: db}
+	if !db.backup.CompareAndSwap(nil, b) {
+		return nil, ErrBusy
 	}
-	db.cancelAutoRecovery()
 	defer func() {
-		db.backup.Store(false)
-		db.resumeCleaner()
-		db.cleanerPinsReleased()
+		if b.image == nil {
+			b.release()
+		}
 	}()
+	db.cancelAutoRecovery()
+	if err := b.captureCut(ctx, withSnapshot); err != nil {
+		return nil, err
+	}
+	image, err := storage.NewBackupImage(ctx, b.capture, db.store.Config)
+	if err != nil {
+		return nil, operationError("backup", "image size", err)
+	}
+	b.image, b.encodedBytes = image, image.EncodedBytes()
+	return b, nil
+}
+
+func (b *PreparedBackup) captureCut(ctx context.Context, withSnapshot bool) error {
+	db := b.db
 	db.writer.Lock()
+	defer db.writer.Unlock()
 	if err := ctx.Err(); err != nil {
-		db.writer.Unlock()
 		return operationError("backup", "wait", err)
 	}
 	if err := db.health(); err != nil {
-		db.writer.Unlock()
 		return err
 	}
 	capture, err := db.store.Capture()
 	if err != nil {
 		db.poison(err)
-		db.writer.Unlock()
 		return operationError("backup", "capture", err)
 	}
-	defer capture.Release()
-	var snapshot *Snapshot
-	if inspect != nil {
-		snapshot, err = db.captureSnapshot()
-		if err != nil {
-			db.writer.Unlock()
-			return err
-		}
-		defer snapshot.Close()
+	b.capture = capture
+	if withSnapshot {
+		b.snapshot, err = db.captureSnapshot()
 	}
-	db.writer.Unlock()
+	return err
+}
+
+func (b *PreparedBackup) EncodedBytes() uint64 { return b.encodedBytes }
+
+func (b *PreparedBackup) CopyTo(ctx context.Context, destination string, inspect func(*Snapshot) error) error {
+	db := b.db
+	db.life.Lock()
+	if db.closing || db.backup.Load() != b {
+		db.life.Unlock()
+		return operationError("backup", "admission", ErrClosed)
+	}
+	if b.copying {
+		db.life.Unlock()
+		return operationError("backup", "admission", ErrBusy)
+	}
+	b.copying = true
+	db.active++
+	db.life.Unlock()
+	defer db.done()
+	defer b.release()
+	return b.copyTo(ctx, destination, inspect)
+}
+
+func (b *PreparedBackup) Close() error {
+	db := b.db
+	db.life.Lock()
+	defer db.life.Unlock()
+	if db.backup.Load() == b && !b.copying {
+		b.release()
+	}
+	return nil
+}
+
+// Only the admitted copier or the idle capture's closer releases its pins.
+// The backup slot becomes available after all resources have been released.
+func (b *PreparedBackup) release() {
+	if b.snapshot != nil {
+		b.snapshot.Close()
+		b.snapshot = nil
+	}
+	if b.capture != nil {
+		b.capture.Release()
+		b.capture, b.image = nil, nil
+	}
+	b.db.backup.Store(nil)
+	b.db.resumeCleaner()
+	b.db.cleanerPinsReleased()
+}
+
+func (b *PreparedBackup) copyTo(ctx context.Context, destination string, inspect func(*Snapshot) error) error {
+	db := b.db
+	if ctx == nil {
+		return validContextError("backup")
+	}
+	if err := errors.Join(ctx.Err(), db.health()); err != nil {
+		return operationError("backup", "admission", err)
+	}
 	yield := func() error {
 		return db.yieldToWriter(ctx, "backup.paced:after")
 	}
 	var beforePublish func() error
 	if inspect != nil {
-		beforePublish = func() error { return inspect(snapshot) }
+		beforePublish = func() error { return inspect(b.snapshot) }
 	}
-	err = db.store.RetryMaintenance(ctx, capture.Segments, func() error {
-		return storage.Backup(ctx, capture, db.store.Config, db.store.IO, destination, yield, db.newIndex, beforePublish)
+	err := db.store.RetryMaintenance(ctx, b.capture.Segments, func() error {
+		return b.image.CopyTo(ctx, db.store.IO, destination, yield, db.newIndex, beforePublish)
 	}, nil)
 	if err != nil {
 		var inspection *storage.BackupInspectionError

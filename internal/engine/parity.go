@@ -159,7 +159,7 @@ func (db *DB) protectSealed(ctx context.Context, captured *parityCut) error {
 	var yield func() error
 	if !recheck {
 		yield = func() error {
-			if db.cleaner.writers.Load() == 0 && !db.backup.Load() {
+			if db.cleaner.writers.Load() == 0 && db.backup.Load() == nil {
 				return nil
 			}
 			timer := time.NewTimer(time.Millisecond)

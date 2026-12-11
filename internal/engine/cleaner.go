@@ -140,7 +140,7 @@ func (db *DB) cleanYield(ctx context.Context) error {
 		if db.manualCheckpoint.Load() {
 			return errManualCheckpointPriority
 		}
-		backup := db.backup.Load()
+		backup := db.backup.Load() != nil
 		if backup && !w.pressure.Load() {
 			w.runUntil = time.Time{}
 			db.deferCleaning("backup", nil)
@@ -343,7 +343,7 @@ func (db *DB) recoverDamaged(ctx context.Context) error {
 	ctx, cancel := context.WithCancel(ctx)
 	w.mu.Lock()
 	w.recoverCancel = cancel
-	if db.manualCheckpoint.Load() || db.backup.Load() {
+	if db.manualCheckpoint.Load() || db.backup.Load() != nil {
 		cancel()
 	}
 	w.mu.Unlock()

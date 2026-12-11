@@ -375,6 +375,18 @@ The default B+tree adds a pinned root at capture. An in-memory index copies
 its key-to-address map during capture. In both modes the captured DATA stays
 pinned until the callback has returned and the backup has finished.
 
+`PrepareBackup` keeps that same cut for callers that must admit the copy by
+size before creating a destination. `EncodedBytes` is the exact sum of portable
+CURRENT, standalone MANIFEST, sealed DATA and the committed active DATA prefix
+(with headers), and the BACKUP descriptor. Preparation does not read DATA or
+access a destination. The size is not a bound on physical allocation,
+directories, inodes, INDEX/validation scratch or source repair. Later writes
+and compaction can change the source but not the prepared cut or its size.
+`CopyTo` is single-use, with optional post-validation inspection as in
+`BackupWithSnapshot`. Release unused cuts with `Close`; they otherwise keep
+the native backup slot and pins until the DB closes. Closing a prepared cut
+does not interrupt a copy in progress; use the copy's context.
+
 Backup/restore use private sibling staging, file syncs, staging-directory sync,
 atomic no-replace directory rename, and parent sync. Linux amd64/arm64 use
 `renameat2(RENAME_NOREPLACE)`; development Darwin uses
