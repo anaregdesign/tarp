@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/anaregdesign/tarp/internal/cache"
-	"github.com/anaregdesign/tarp/internal/format"
 	"github.com/anaregdesign/tarp/internal/index"
 	"github.com/anaregdesign/tarp/internal/platform"
 )
@@ -28,75 +27,10 @@ const (
 	_ uint = cache.PageCharge - pageCharge
 )
 
-// After bulk replay, an existing-key overwrite copies at most one path
-// without splitting or copying overflow keys. Allow rounding at the pager
-// boundary and one unit each for the two transaction ID logs.
-const ReservedOverwriteScratchBytes = ((format.ReservedBatchMaxRecords*maxDepth*pageSize+platform.RecoveryArenaUnit-1)/platform.RecoveryArenaUnit + 3) * platform.RecoveryArenaUnit
-
-// ReservedMixedScratchBytes bounds the extra workspace after a fresh packed
-// Full replay. edits includes every allotted batch, even a final failed edit.
-// It does not take credit for freeing pages or closing pinned roots.
-func ReservedMixedScratchBytes(maxSequence, maxKey int64, edits uint64) (int64, bool) {
-	if maxSequence <= 0 || maxKey <= 0 || edits > uint64(maxSequence) {
-		return 0, false
-	}
-	const unit = platform.RecoveryArenaUnit
-	if edits == 0 {
-		return unit, true
-	}
-	const cellKey = max(maxInline, inlinePrefixBytes+16)
-	const leafCells = (pageSize - header - maxInline) / (3 + cellKey + addressSize)
-	const branchCells = (pageSize - header - maxInline) / (3 + cellKey + 8)
-	const fanout = branchCells + 1
-	var packedDepth uint64 = 1
-	for nodes := (maxSequence-1)/leafCells + 1; nodes > 1; nodes = (nodes-1)/fanout + 1 {
-		packedDepth++
-	}
-	// A split can add a level immediately. To exceed each new maximum, the
-	// root starts with one separator and needs at least branchCells more.
-	// An edit propagates at most one separator to the root; replacing a
-	// collapsed root at that same height also starts with one separator.
-	depth := func(before uint64) uint64 {
-		if before == 0 {
-			return packedDepth
-		}
-		return packedDepth + 1 + (before-1)/branchCells
-	}
-	if depth(edits) > maxDepth {
-		return 0, false
-	}
-	var levels int64
-	for i := uint64(0); i < edits; i++ {
-		levels += int64(depth(i))
-	}
-	n := int64(edits) // The height check also bounds this loop and these products.
-	bulk, ok := BulkScratchBytes(maxSequence, maxKey)
-	if !ok {
-		return 0, false
-	}
-	// At each visited level, budget a merge output and both split outputs,
-	// plus a new root per edit. Retirement may log the prior node, both
-	// merged children and collapsed root levels. Each visited node may also
-	// retire a key chain. Inserts and leaf splits can create one chain each.
-	const newPageBytes = pageSize + 2*8 // pager, allocation log and free stack
-	const retiredIDBytes = 8 + 16       // old-ID log and pinned retirement queue
-	bytes := (3*levels+n)*newPageBytes + (4*levels+n)*retiredIDBytes + bulk/pageSize*8
-	if maxKey > maxInline {
-		overflow := (maxKey-inlinePrefixBytes-1)/(pageSize-header) + 1
-		perOverflow := 2*n*newPageBytes + (levels+n)*retiredIDBytes
-		if overflow > (math.MaxInt64-6*unit-bytes)/perOverflow {
-			return 0, false
-		}
-		bytes += overflow * perOverflow
-	}
-	// Independently rounded pager growth, free stack, two ID logs and queue.
-	return ((bytes-1)/unit + 1 + 5) * unit, true
-}
-
 // countedFile measures logical file lengths (including holes), rather than
 // inferring host-device writes from a scratch file's apparent size.
 type countedFile struct {
-	platform.ScratchFile
+	*os.File
 	size        int64
 	total, peak *atomic.Int64
 }
@@ -114,31 +48,31 @@ func (f *countedFile) resize(size int64) {
 	}
 }
 func (f *countedFile) Write(b []byte) (int, error) {
-	n, err := f.ScratchFile.Write(b)
+	n, err := f.File.Write(b)
 	f.resize(f.size + int64(n))
 	return n, err
 }
 func (f *countedFile) WriteAt(b []byte, off int64) (int, error) {
-	n, err := f.ScratchFile.WriteAt(b, off)
+	n, err := f.File.WriteAt(b, off)
 	if n > 0 && off+int64(n) > f.size {
 		f.resize(off + int64(n))
 	}
 	return n, err
 }
 func (f *countedFile) Truncate(size int64) error {
-	if err := f.ScratchFile.Truncate(size); err != nil {
+	if err := f.File.Truncate(size); err != nil {
 		return err
 	}
 	f.resize(size)
 	return nil
 }
-func (f *countedFile) Close() error { err := f.ScratchFile.Close(); f.resize(0); return err }
+func (f *countedFile) Close() error { err := f.File.Close(); f.resize(0); return err }
 func (s *pager) temp() (*countedFile, error) {
-	file, err := s.openScratch()
+	file, err := platform.OpenScratch(s.dir, "tarp-index-*")
 	if err != nil {
 		return nil, err
 	}
-	return &countedFile{ScratchFile: file, total: &s.scratchBytes, peak: &s.scratchPeak}, nil
+	return &countedFile{File: file, total: &s.scratchBytes, peak: &s.scratchPeak}, nil
 }
 
 type cachedPage struct {
@@ -161,7 +95,6 @@ type pager struct {
 	baseCloser                io.Closer
 	basePages                 uint64
 	dir                       string
-	openScratch               func() (platform.ScratchFile, error)
 	pool                      *cache.PoolPageSpace
 	capacity                  int
 	cache                     map[uint64]*list.Element
@@ -179,7 +112,7 @@ type pager struct {
 	freeBytes int64
 }
 
-func newPager(dir string, budget int64, openScratch func() (platform.ScratchFile, error)) (*pager, error) {
+func newPager(dir string, budget int64) (*pager, error) {
 	if budget == 0 {
 		budget = DefaultBudget
 	}
@@ -187,10 +120,7 @@ func newPager(dir string, budget int64, openScratch func() (platform.ScratchFile
 		return nil, fmt.Errorf("btree: index budget %d below %d", budget, MinBudget)
 	}
 	// Reserve half for descent/encoding, rollback and scratch buffers.
-	if openScratch == nil {
-		openScratch = func() (platform.ScratchFile, error) { return platform.OpenScratch(dir, "tarp-index-*") }
-	}
-	s := &pager{budget: budget, dir: dir, openScratch: openScratch, capacity: int(budget / 2 / pageCharge), cache: make(map[uint64]*list.Element)}
+	s := &pager{budget: budget, dir: dir, capacity: int(budget / 2 / pageCharge), cache: make(map[uint64]*list.Element)}
 	f, err := s.temp()
 	if err != nil {
 		return nil, err

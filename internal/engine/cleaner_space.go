@@ -59,9 +59,6 @@ func (db *DB) recordCleanerSpace(available uint64) {
 // committed bytes. An admitted operation still handles ENOSPC from the actual
 // write, since another filesystem user can consume space after this check.
 func (db *DB) checkWriteReserve(operation string, charge uint64) error {
-	if db.store.ReservedPublicationEnabled() {
-		return nil // Reserved stores do not run the automatic cleaner.
-	}
 	reserve := db.cleanerWriteReserve()
 	if reserve == 0 {
 		return nil

@@ -48,11 +48,6 @@ func (db *DB) manualCompact(ctx context.Context, mode checkpointMode) (CompactRe
 	if err := ctx.Err(); err != nil {
 		return result, operationError("compact", "context", err)
 	}
-	if mode != keyOrder {
-		if err := db.store.CheckReserveLayout(); err != nil {
-			return result, operationError("compact", "admission", err)
-		}
-	}
 	// A read-only repeat linearizes here. Avoid waking a maintenance worker
 	// or constructing a snapshot just to discover there is no work.
 	if mode == keyOrder {
@@ -115,10 +110,6 @@ func (db *DB) checkpointAttempt(ctx context.Context, mode checkpointMode) (resul
 		return result, err
 	}
 	ordered := mode == keyOrder || mode == keyRecovery
-	reserved := ordered && db.store.ReservedPublicationEnabled()
-	if reserved && db.mixedReserveLimit != 0 {
-		db.reserveMutated = true
-	}
 	hasDamage := db.store.HasUnavailableSource()
 	if (mode == sourceOrder || mode == keyOrder && db.store.HasOrderedBase()) &&
 		db.store.Current.LastUserSequence == db.store.Catalog.CheckpointCutoffSequence && !hasDamage {
@@ -137,12 +128,7 @@ func (db *DB) checkpointAttempt(ctx context.Context, mode checkpointMode) (resul
 			return result, operationError("compact", "space reserve", err)
 		}
 	}
-	if reserved {
-		if err := db.store.CheckReservedLayoutAdvance(db.store.Current.LastUserSequence); err != nil {
-			db.writer.Unlock()
-			return result, operationError("compact", "admission", err)
-		}
-	} else if db.store.Current.ActiveCommittedEndOffset != format.SegmentHeaderBytes {
+	if db.store.Current.ActiveCommittedEndOffset != format.SegmentHeaderBytes {
 		if err := db.sealActive(); err != nil {
 			db.storageFailure(err)
 			db.writer.Unlock()
@@ -274,8 +260,7 @@ func (db *DB) checkpointAttempt(ctx context.Context, mode checkpointMode) (resul
 	if err := checkpoint.Protect(ctx); err != nil {
 		return result, operationError("compact", "output parity", err)
 	}
-	replaceActive := reserved && capture.Current.ActiveCommittedEndOffset != format.SegmentHeaderBytes
-	oldData, newData := checkpointDataTotals(capture, checkpoint.Entries(), replaceActive)
+	oldData, newData := checkpointDataTotals(capture, checkpoint.Entries())
 	db.writer.Lock()
 	if err := errors.Join(ctx.Err(), db.health()); err != nil {
 		db.writer.Unlock()
@@ -289,13 +274,8 @@ func (db *DB) checkpointAttempt(ctx context.Context, mode checkpointMode) (resul
 		return result, compactCleanupError(err)
 	}
 	maxBatch := storage.RelocationBatchCount
-	publishedErr := checkpoint.Install(ctx)
-	failed := operationFault(publishedErr)
-	committed := publishedErr == nil || failed != nil && failed.Outcome == Committed
-	if committed {
-		if reserved {
-			db.reserveMutated = true
-		}
+	err = checkpoint.Install()
+	if err == nil {
 		db.layoutRemapping = true
 		db.resetParity()
 		db.replaceDataStats(oldData, newData)
@@ -304,10 +284,10 @@ func (db *DB) checkpointAttempt(ctx context.Context, mode checkpointMode) (resul
 			maxBatch = 128 // The spool still caps a batch of small keys at 8 KiB.
 		}
 	}
-	db.storageFailure(publishedErr)
+	db.storageFailure(err)
 	db.writer.Unlock()
-	if !committed {
-		return result, operationError("compact", "publication", publishedErr)
+	if err != nil {
+		return result, operationError("compact", "publication", err)
 	}
 	db.relocate(moves, maxBatch, "compact.remap:after", ordered && db.opts.IndexMode == IndexBTree)
 	capture.Release()
@@ -318,13 +298,10 @@ func (db *DB) checkpointAttempt(ctx context.Context, mode checkpointMode) (resul
 	db.layoutRemapping = false
 	db.purgeCleanIndexPages()
 	if err := db.health(); err != nil {
-		return result, &OpError{Operation: "compact", Phase: "post-publication", Outcome: Committed, Err: errors.Join(err, publishedErr)}
+		return result, &OpError{Operation: "compact", Phase: "post-publication", Outcome: Committed, Err: err}
 	}
 	db.resetCleanerInventory()
 	result.UnlinkedBytes, result.PinnedRetiredDataBytes, err = db.cleanupCheckpoint(ordered)
-	if publishedErr != nil {
-		return result, operationError("compact", "publication", errors.Join(publishedErr, err))
-	}
 	return result, compactCleanupError(err)
 }
 

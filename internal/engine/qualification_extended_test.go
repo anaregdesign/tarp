@@ -246,7 +246,7 @@ func runExtendedPowerCase(t *testing.T, cfg qualification.PowerCase, dir, output
 		}
 		storageCfg := storage.Config{MaxRecordBytes: opts.MaxRecordBytes,
 			TargetSegmentBytes: opts.TargetSegmentBytes, Handles: opts.ReadFileHandles}
-		if err := storage.Backup(t.Context(), capture, storageCfg, fs, output, nil, db.newIndex, nil, nil); err != nil {
+		if err := storage.Backup(t.Context(), capture, storageCfg, fs, output, nil, db.newIndex, nil); err != nil {
 			t.Fatal(err)
 		}
 		fmt.Printf("TARP_CAPTURE %d\n", Observe(db).Frontier().LastUserSequence)

@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"os"
 	"path/filepath"
 	"syscall"
@@ -106,16 +105,7 @@ type BackupInspectionError struct{ Err error }
 func (e *BackupInspectionError) Error() string { return e.Err.Error() }
 func (e *BackupInspectionError) Unwrap() error { return e.Err }
 
-// BackupDestinationAdmissionError distinguishes caller lease failures from
-// errors in the pinned source, so no DATA repair or retry can follow.
-type BackupDestinationAdmissionError struct{ Err error }
-
-func (e *BackupDestinationAdmissionError) Error() string { return e.Err.Error() }
-func (e *BackupDestinationAdmissionError) Unwrap() error { return e.Err }
-
-func Backup(ctx context.Context, capture *Capture, cfg Config, fs *IO, destination string, yield func() error, newIndex func() (index.Backend, error), beforePublish func() error,
-	acquire func(context.Context, syscall.RawConn, uint64) (func(), error),
-) (returned error) {
+func Backup(ctx context.Context, capture *Capture, cfg Config, fs *IO, destination string, yield func() error, newIndex func() (index.Backend, error), beforePublish func() error) (returned error) {
 	target, err := destinationPath(filepath.Dir(capture.Segments[0].Segment.Path), destination)
 	if err != nil {
 		return err
@@ -125,29 +115,12 @@ func Backup(ctx context.Context, capture *Capture, cfg Config, fs *IO, destinati
 		return err
 	}
 	published := false
-	var release func()
 	defer func() {
 		if !published {
 			returned = errors.Join(returned, cleanStage(fs, stage, "backup"))
 		}
-		if release != nil {
-			release()
-		}
 	}()
-	var admitMetadata func([2]backupMetadataFile) error
-	if acquire != nil {
-		admitMetadata = func(files [2]backupMetadataFile) error {
-			bytes, err := backupDestinationBytes(capture, files)
-			if err == nil {
-				release, err = acquireBackupDestination(ctx, stage, bytes, acquire)
-			}
-			if err != nil {
-				return &BackupDestinationAdmissionError{Err: err}
-			}
-			return nil
-		}
-	}
-	meta, err := writeBackupMetadata(capture, cfg, fs, stage, "backup.metadata", admitMetadata)
+	meta, err := writeBackupMetadata(capture, cfg, fs, stage, "backup.metadata")
 	if err != nil {
 		return err
 	}
@@ -203,69 +176,16 @@ func Backup(ctx context.Context, capture *Capture, cfg Config, fs *IO, destinati
 	return err
 }
 
-type backupMetadataFile struct {
-	name string
-	data []byte
-}
-
-func backupDestinationBytes(capture *Capture, files [2]backupMetadataFile) (uint64, error) {
-	total := uint64(format.BackupManifestFixedBytes)
-	add := func(name string, bytes uint64) bool {
-		entry := uint64(format.BackupManifestFileBytes(name))
-		if entry > math.MaxUint64-total || bytes > math.MaxUint64-total-entry {
-			return false
-		}
-		total += bytes + entry
-		return true
-	}
-	for _, file := range files {
-		if !add(file.name, uint64(len(file.data))) {
-			return 0, errors.New("storage: backup destination size overflow")
-		}
-	}
-	for _, captured := range capture.Segments {
-		entry := captured.Entry
-		if entry.Bytes < 0 || !add(DataName(capture.Current.UUID, captured.Segment.ID), uint64(entry.Bytes)) {
-			return 0, errors.New("storage: backup destination size overflow")
-		}
-	}
-	return total, nil
-}
-
-func acquireBackupDestination(ctx context.Context, stage string, bytes uint64,
-	acquire func(context.Context, syscall.RawConn, uint64) (func(), error),
-) (_ func(), returned error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	dir, err := os.Open(stage)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { returned = errors.Join(returned, dir.Close()) }()
-	raw, err := dir.SyscallConn()
-	if err != nil {
-		return nil, err
-	}
-	release, err := acquire(ctx, raw, bytes)
-	if err == nil && release == nil {
-		return nil, errors.New("storage: backup destination acquire must return a release")
-	}
-	return release, errors.Join(err, ctx.Err())
-}
-
-func writeBackupMetadata(capture *Capture, cfg Config, fs *IO, stage, point string, beforeWrite func([2]backupMetadataFile) error) (format.Backup, error) {
+func writeBackupMetadata(capture *Capture, cfg Config, fs *IO, stage, point string) (format.Backup, error) {
 	frontier, manifest := capture.PortableCatalog()
 	meta := format.Backup{UUID: frontier.UUID, LastUserSequence: frontier.LastUserSequence, CheckpointCutoffSequence: capture.Catalog.CheckpointCutoffSequence,
 		SourceMaxRecordBytes: cfg.MaxRecordBytes}
-	files := [...]backupMetadataFile{
+	files := [...]struct {
+		name string
+		data []byte
+	}{
 		{"CURRENT", format.EncodeFrontier(frontier)},
 		{ManifestName(frontier.UUID, frontier.ManifestID), manifest},
-	}
-	if beforeWrite != nil {
-		if err := beforeWrite(files); err != nil {
-			return format.Backup{}, err
-		}
 	}
 	for _, file := range files {
 		if err := fs.NewFile(filepath.Join(stage, file.name), file.data, point); err != nil {
@@ -650,9 +570,6 @@ func validateBackupImage(ctx context.Context, dir string, verify imageVerifier) 
 	}
 	if errors.Is(err, format.ErrUnsupported) {
 		return nil, fmt.Errorf("%w: backup selected an incompatible CURRENT", ErrCorrupt)
-	}
-	if err == nil && img.Current.Recovery.Enabled() {
-		return nil, fmt.Errorf("%w: backup CURRENT carries local recovery enrollment", ErrCorrupt)
 	}
 	return img, err
 }

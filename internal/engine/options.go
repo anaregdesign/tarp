@@ -6,7 +6,6 @@ import (
 
 	"github.com/anaregdesign/tarp/internal/entrysize"
 	"github.com/anaregdesign/tarp/internal/format"
-	"github.com/anaregdesign/tarp/internal/storage"
 )
 
 // IndexMode selects a derived key index for this open handle.
@@ -50,7 +49,6 @@ type Options struct {
 	// Each occurrence of a found key counts. Zero selects 64 MiB.
 	MaxBatchGetValueBytes int64
 	CommitTelemetry       bool
-	RecoveryCapacity      storage.RecoveryCapacity
 	CachePool             *CachePool
 }
 
@@ -86,14 +84,6 @@ func (o Options) normalized() (Options, error) {
 	}
 	if o.OpenValidation > Indexed {
 		return o, fmt.Errorf("%w: unknown open validation %d", ErrInvalidOptions, o.OpenValidation)
-	}
-	if o.RecoveryCapacity.Enabled() {
-		if o.OpenValidation != Full || o.IndexMode != IndexBTree {
-			return o, fmt.Errorf("%w: RecoveryCapacity requires Full and IndexBTree", ErrInvalidOptions)
-		}
-		if _, err := o.RecoveryCapacity.ArenaBytes(); err != nil {
-			return o, fmt.Errorf("%w: %w", ErrInvalidOptions, err)
-		}
 	}
 	switch o.IndexMode {
 	case IndexMemory:

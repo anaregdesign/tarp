@@ -113,9 +113,6 @@ func (db *DB) runIndexCheckpoint(ctx context.Context, op string, incremental boo
 	if err := ctx.Err(); err != nil {
 		return operationError(op, "context", err)
 	}
-	if err := db.store.CheckReserveLayout(); err != nil {
-		return operationError(op, "admission", err)
-	}
 	if !db.manualCheckpoint.CompareAndSwap(false, true) {
 		return ErrBusy
 	}

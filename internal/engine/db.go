@@ -15,7 +15,6 @@ import (
 	"github.com/anaregdesign/tarp/internal/entrysize"
 	"github.com/anaregdesign/tarp/internal/format"
 	"github.com/anaregdesign/tarp/internal/index"
-	"github.com/anaregdesign/tarp/internal/index/btree"
 	"github.com/anaregdesign/tarp/internal/platform"
 	"github.com/anaregdesign/tarp/internal/storage"
 )
@@ -78,9 +77,7 @@ type DB struct {
 	memoryRemap *memoryCheckpointRemap
 	// Protected by writer. Selected DATA accounting can be incomplete until
 	// relocation finishes after a checkpoint or cleaning publication.
-	layoutRemapping   bool
-	reserveMutated    bool   // Writer gate; no further reserved work on this handle.
-	mixedReserveLimit uint32 // Immutable input limit; zero is not mixed enrollment.
+	layoutRemapping bool
 
 	// Keep the workers last so their growth cannot shift the fields used by Get.
 	readSegments scanSegmentSets
@@ -99,11 +96,7 @@ func Open(dir string, opts Options) (*DB, error) {
 
 // OpenContext optionally requires an initialized database.
 func OpenContext(ctx context.Context, dir string, opts Options, existingOnly bool) (*DB, error) {
-	return openDB(ctx, dir, opts, existingOnly, false, nil, nil)
-}
-
-func OpenEnrolledFull(ctx context.Context, dir string, opts Options) (*DB, error) {
-	return openDB(ctx, dir, opts, true, true, nil, nil)
+	return openDB(ctx, dir, opts, existingOnly, nil, nil)
 }
 
 // OpenWithIO attaches storage event hooks before recovery and worker startup.
@@ -113,10 +106,10 @@ func OpenWithIO(dir string, opts Options, fs *storage.IO) (*DB, error) {
 
 // OpenWithHooks attaches engine and storage hooks before the first worker pass.
 func OpenWithHooks(dir string, opts Options, fs *storage.IO, hooks *Hooks) (*DB, error) {
-	return openDB(context.Background(), dir, opts, false, false, fs, hooks)
+	return openDB(context.Background(), dir, opts, false, fs, hooks)
 }
 
-func openDB(ctx context.Context, dir string, opts Options, existingOnly, requireRecovery bool, fs *storage.IO, hooks *Hooks) (*DB, error) {
+func openDB(ctx context.Context, dir string, opts Options, existingOnly bool, fs *storage.IO, hooks *Hooks) (*DB, error) {
 	if ctx == nil {
 		return nil, validContextError("open")
 	}
@@ -127,10 +120,7 @@ func openDB(ctx context.Context, dir string, opts Options, existingOnly, require
 	if err != nil {
 		return nil, err
 	}
-	if requireRecovery && !opts.RecoveryCapacity.Enabled() {
-		return nil, operationError("open", "options", fmt.Errorf("%w: supply the selected RecoveryCapacity limits", ErrRecoveryCapacity))
-	}
-	s, keys, err := openStore(ctx, dir, opts, existingOnly, fs, requireRecovery)
+	s, keys, err := openStore(ctx, dir, opts, existingOnly, fs)
 	if err != nil {
 		return nil, operationError("open", "recovery", err)
 	}
@@ -141,8 +131,9 @@ func openDB(ctx context.Context, dir string, opts Options, existingOnly, require
 		return nil, err
 	}
 	db := newOpenedDB(opts, s, keys, vc, hooks)
-	// Finish Open once it has durably initialized or enrolled the directory.
-	if err := ctx.Err(); err != nil && !s.Created && !s.EnrolledRecovery {
+	// Finish opening a fresh, empty database once initialization has published
+	// CURRENT. Only recovery has a cancellable index to hand off to the worker.
+	if err := ctx.Err(); err != nil && !s.Created {
 		vc.Close()
 		return nil, operationError("open", "recovery", errors.Join(err, keys.Close(), s.Close()))
 	}
@@ -163,7 +154,6 @@ func openValueCache(opts Options) (valueCache, error) {
 
 func newOpenedDB(opts Options, s *storage.Store, keys index.Backend, vc valueCache, hooks *Hooks) *DB {
 	db := &DB{opts: opts, store: s, keys: keys, segments: make(map[uint64]*storage.DataSegment), cache: vc, closed: make(chan struct{}), hooks: hooks}
-	db.mixedReserveLimit = s.Current.Reserve.BatchRecords
 	if opts.CommitTelemetry {
 		db.commitStats = new(commitstats.Recorder)
 	}
@@ -184,24 +174,15 @@ func newOpenedDB(opts Options, s *storage.Store, keys index.Backend, vc valueCac
 	return db
 }
 
-func openStore(ctx context.Context, dir string, opts Options, existingOnly bool, fs *storage.IO, requireRecovery bool) (*storage.Store, index.Backend, error) {
+func openStore(ctx context.Context, dir string, opts Options, existingOnly bool, fs *storage.IO) (*storage.Store, index.Backend, error) {
 	cfg := storage.Config{
 		IndexedOpen:    opts.OpenValidation == Indexed,
 		MaxRecordBytes: opts.MaxRecordBytes, TargetSegmentBytes: opts.TargetSegmentBytes, Handles: opts.ReadFileHandles,
-		RecoveryCapacity: opts.RecoveryCapacity, RequireRecoveryEnrollment: requireRecovery,
 	}
 	return storage.OpenIndexed(ctx, dir, cfg, existingOnly, fs, func(s *storage.Store) (index.Backend, error) {
-		if open := s.RecoveryScratch(); open != nil {
-			pageSpace, err := opts.CachePool.openPageSpace()
-			if err != nil {
-				return nil, err
-			}
-			return btree.NewWithScratchWithPool(opts.BTreeMemoryBudgetBytes/2, open, pageSpace)
-		}
 		return openForegroundIndex(s, opts.IndexMode, opts.BTreeMemoryBudgetBytes/2, opts.CachePool)
 	}, opts.importCheckpoint, opts.fastCheckpointImporter())
 }
-
 func (db *DB) health() error {
 	if f := db.failed.Load(); f != nil {
 		return errors.Join(ErrUnhealthy, f.err)
@@ -424,14 +405,9 @@ func (db *DB) Delete(key []byte) (result error) {
 	return db.mutate(format.Delete, key, nil, attempt)
 }
 
-type writeCut struct {
-	active uint64
-	sealed int
-}
-
-// lockMutation notifies automatic maintenance of queued writers and captures
-// the selected layout under the writer gate.
-func (db *DB) lockMutation(attempt *commitstats.Attempt, reserved bool) writeCut {
+// lockMutation notifies automatic maintenance of queued writers and returns the
+// active file ID used to detect a rotation when releasing the writer gate.
+func (db *DB) lockMutation(attempt *commitstats.Attempt) uint64 {
 	db.cleaner.writers.Add(1)
 	hooks := db.hooks
 	if hooks != nil && hooks.WriterWait != nil {
@@ -439,19 +415,16 @@ func (db *DB) lockMutation(attempt *commitstats.Attempt, reserved bool) writeCut
 	}
 	attempt.Begin(commitstats.WriterWait)
 	db.writer.Lock()
-	if !reserved && db.store.ReservedPublicationEnabled() {
-		db.reserveMutated = true
-	}
 	attempt.Begin(commitstats.Prepare)
 	if hooks != nil && hooks.WriterWait != nil {
 		hooks.WriterWait(true)
 	}
-	return writeCut{active: db.store.Current.ActiveID, sealed: db.store.CatalogEntries().Len()}
+	return db.store.Current.ActiveID
 }
 
-func (db *DB) unlockMutation(before writeCut, invalidatedSealed bool) {
-	rotated := before.active != db.store.Current.ActiveID
-	if db.store.CatalogEntries().Len() > before.sealed {
+func (db *DB) unlockMutation(previousActive uint64, invalidatedSealed bool) {
+	rotated := previousActive != db.store.Current.ActiveID
+	if rotated {
 		db.cleanerSealed()
 	}
 	if db.memoryRemap != nil {
@@ -476,9 +449,9 @@ func (db *DB) mutate(kind uint8, key, value []byte, attempt *commitstats.Attempt
 	if kind == format.Delete {
 		op = "delete"
 	}
-	before := db.lockMutation(attempt, false)
+	previousActive := db.lockMutation(attempt)
 	invalidatedSealed := false
-	defer func() { db.unlockMutation(before, invalidatedSealed) }()
+	defer func() { db.unlockMutation(previousActive, invalidatedSealed) }()
 	defer attempt.Stop()
 	if err := db.health(); err != nil {
 		return err
@@ -527,17 +500,19 @@ func (db *DB) mutate(kind uint8, key, value []byte, attempt *commitstats.Attempt
 	tx.Commit()
 	finished = true
 	invalidatedSealed = db.applyMutation(kind, entry, loc, old)
-	db.countWriteCommit(uint64(db.store.CatalogEntries().Len() - before.sealed))
+	db.countWriteCommit(previousActive)
 	return nil
 }
 
 // countWriteCommit runs once per published single or batch write under state.
-func (db *DB) countWriteCommit(addedSegments uint64) {
+func (db *DB) countWriteCommit(previousActive uint64) {
 	db.revision++
 	db.publishedSeq = db.store.Current.LastUserSequence
 	db.stats.WriteCommits++
-	db.stats.SelectedSegments += addedSegments
-	db.stats.SelectedDataBytes += addedSegments * format.SegmentHeaderBytes
+	if db.store.Current.ActiveID != previousActive {
+		db.stats.SelectedSegments++
+		db.stats.SelectedDataBytes += format.SegmentHeaderBytes
+	}
 }
 
 type ownedMutation struct {
@@ -615,15 +590,13 @@ func (db *DB) Close() error {
 	<-db.cleaner.done
 	<-db.parity.done
 	var checkpointErr error
+	if db.opts.IndexMode == IndexBTree && db.health() == nil {
+		checkpointErr = db.checkpointIndex(context.Background(), "checkpoint index", false, true)
+	}
 	var parityErr error
-	if !db.store.ProtectedRecovery() {
-		if db.opts.IndexMode == IndexBTree && db.health() == nil {
-			checkpointErr = db.checkpointIndex(context.Background(), "checkpoint index", false, true)
-		}
-		if db.health() == nil {
-			if err := db.protectSealed(context.Background(), nil); err != nil {
-				parityErr = operationError("close", "protect parity", err)
-			}
+	if db.health() == nil {
+		if err := db.protectSealed(context.Background(), nil); err != nil {
+			parityErr = operationError("close", "protect parity", err)
 		}
 	}
 	db.releaseCleanerCandidates()

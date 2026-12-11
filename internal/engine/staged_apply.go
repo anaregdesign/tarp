@@ -10,7 +10,6 @@ import (
 	"iter"
 	"os"
 	"slices"
-	"syscall"
 	"time"
 
 	"github.com/anaregdesign/tarp/internal/commitstats"
@@ -27,40 +26,7 @@ const (
 	stagedApplyOp          = "apply staged"
 )
 
-// StagedApplyLeases controls the independent input spool and candidate DATA leases.
-type StagedApplyLeases struct {
-	MaxInputBytes uint64
-	AcquireInput  func(context.Context, syscall.RawConn, uint64) (release func(), err error)
-	AcquireData   func(context.Context, syscall.RawConn, uint64, uint64) (finish func(resolved bool), err error)
-}
-
-func (db *DB) ApplyStaged(ctx context.Context, mutations iter.Seq2[MixedOp, error]) error {
-	return db.applyStaged(ctx, mutations, StagedApplyLeases{MaxInputBytes: MaxStagedApplyBytes})
-}
-
-func (db *DB) ApplyStagedWithInputLease(
-	ctx context.Context, mutations iter.Seq2[MixedOp, error], maxInputBytes uint64,
-	acquire func(context.Context, syscall.RawConn, uint64) (func(), error),
-) error {
-	if acquire == nil {
-		return operationError(stagedApplyOp, "admission", fmt.Errorf("%w: an acquire callback is required for the staged input lease", ErrInvalidOptions))
-	}
-	return db.ApplyStagedWithLeases(ctx, mutations, StagedApplyLeases{MaxInputBytes: maxInputBytes, AcquireInput: acquire})
-}
-
-func (db *DB) ApplyStagedWithLeases(ctx context.Context, mutations iter.Seq2[MixedOp, error], leases StagedApplyLeases) error {
-	if leases.MaxInputBytes > MaxStagedApplyBytes || (leases.MaxInputBytes == 0) != (leases.AcquireInput == nil) {
-		return operationError(stagedApplyOp, "admission", fmt.Errorf("%w: staged input lease requires a positive byte limit within MaxStagedApplyBytes and an acquire callback", ErrInvalidOptions))
-	}
-	if leases.MaxInputBytes == 0 {
-		leases.MaxInputBytes = MaxStagedApplyBytes
-	}
-	return db.applyStaged(ctx, mutations, leases)
-}
-
-func (db *DB) applyStaged(
-	ctx context.Context, mutations iter.Seq2[MixedOp, error], leases StagedApplyLeases,
-) (result error) {
+func (db *DB) ApplyStaged(ctx context.Context, mutations iter.Seq2[MixedOp, error]) (result error) {
 	if ctx == nil {
 		return validContextError(stagedApplyOp)
 	}
@@ -90,12 +56,6 @@ func (db *DB) applyStaged(
 	}
 	defer db.staging.Store(false)
 	input := &stagedInput{}
-	data := stagedDataLease{acquire: leases.AcquireData}
-	defer func() {
-		if data.finish != nil {
-			data.finish(!data.unresolved)
-		}
-	}()
 	defer func() {
 		if input.file == nil {
 			return
@@ -103,31 +63,24 @@ func (db *DB) applyStaged(
 		if err := input.file.Close(); err != nil {
 			result = stagedCleanup(result, input.committed, err)
 		}
-		if input.release != nil {
-			input.release()
-		}
 	}()
-	if err := db.prepareStagedInput(ctx, input, mutations, leases.MaxInputBytes, leases.AcquireInput, attempt); err != nil {
+	if err := db.prepareStagedInput(ctx, input, mutations, attempt); err != nil {
 		return &OpError{Operation: stagedApplyOp, Phase: "input", Outcome: NotApplied, Err: publicCause(err)}
 	}
 	if input.count == 0 {
 		return nil
 	}
-	return db.commitStagedInput(ctx, input, &data, attempt)
+	return db.commitStagedInput(ctx, input, attempt)
 }
 
 type stagedInput struct {
 	file      *os.File
-	release   func()
 	count     int
 	bytes     uint64
 	committed bool
 }
 
-func (db *DB) prepareStagedInput(
-	ctx context.Context, input *stagedInput, mutations iter.Seq2[MixedOp, error], maxInputBytes uint64,
-	acquire func(context.Context, syscall.RawConn, uint64) (func(), error), attempt *commitstats.Attempt,
-) error {
+func (db *DB) prepareStagedInput(ctx context.Context, input *stagedInput, mutations iter.Seq2[MixedOp, error], attempt *commitstats.Attempt) error {
 	var previous []byte
 	var writer *bufio.Writer
 	var allowance uint64
@@ -156,8 +109,8 @@ func (db *DB) prepareStagedInput(
 			return &BatchLimitError{Kind: BatchEntrySizeLimit, Index: position, Entry: size}
 		}
 		recordBytes := entrysize.RecordBytes(uint64(len(change.Key)), uint64(len(change.Value)))
-		if input.bytes+recordBytes > maxInputBytes {
-			return &BatchLimitError{Kind: BatchRecordBytesLimit, Index: position, Actual: input.bytes + recordBytes, Limit: maxInputBytes}
+		if input.bytes+recordBytes > MaxStagedApplyBytes {
+			return &BatchLimitError{Kind: BatchRecordBytesLimit, Index: position, Actual: input.bytes + recordBytes, Limit: MaxStagedApplyBytes}
 		}
 		if writer == nil {
 			allowance, err = db.stagedScratchAllowance(attempt)
@@ -174,25 +127,6 @@ func (db *DB) prepareStagedInput(
 			input.file, err = platform.OpenScratch(dir, "tarp-staged-input-*")
 			if err != nil {
 				return err
-			}
-			if acquire != nil {
-				if err := ctx.Err(); err != nil {
-					return err
-				}
-				file, err := input.file.SyscallConn()
-				if err != nil {
-					return err
-				}
-				input.release, err = acquire(ctx, file, maxInputBytes)
-				if err != nil {
-					return err
-				}
-				if input.release == nil {
-					return fmt.Errorf("%w: staged input lease returned no release callback", ErrInvalidOptions)
-				}
-				if err := ctx.Err(); err != nil {
-					return err
-				}
 			}
 			writer = bufio.NewWriterSize(input.file, 32<<10)
 		}
@@ -276,45 +210,9 @@ func (input *stagedInput) replay(ctx context.Context, maxRecord int64, visit fun
 	return nil
 }
 
-type stagedDataLease struct {
-	acquire    func(context.Context, syscall.RawConn, uint64, uint64) (func(bool), error)
-	finish     func(bool)
-	unresolved bool
-}
-
-func (db *DB) acquireStagedDataLease(ctx context.Context, input *stagedInput, lease *stagedDataLease) (result error) {
-	dir, err := os.Open(db.store.Dir)
-	if err != nil {
-		return err
-	}
-	defer func() { result = errors.Join(result, dir.Close()) }()
-	connection, err := dir.SyscallConn()
-	if err != nil {
-		return err
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	// Every consecutive pair of output files contains more than one file's
-	// payload capacity: the next file starts with a record that did not fit
-	// in the first. Each output record belongs to the validated input, and
-	// missing Deletes can only remove bytes from that total.
-	payloadCapacity := uint64(db.opts.TargetSegmentBytes - format.SegmentHeaderBytes)
-	files := min(uint64(input.count), uint64(MaxStagedApplySegments), 1+2*(input.bytes/(payloadCapacity+1)))
-	bound := input.bytes + files*format.SegmentHeaderBytes + db.store.StagedTailBytes()
-	lease.finish, err = lease.acquire(ctx, connection, bound, files)
-	if err != nil {
-		return err
-	}
-	if lease.finish == nil {
-		return fmt.Errorf("%w: staged DATA lease returned no finish callback", ErrInvalidOptions)
-	}
-	return ctx.Err()
-}
-
-func (db *DB) commitStagedInput(ctx context.Context, input *stagedInput, data *stagedDataLease, attempt *commitstats.Attempt) (result error) {
-	before := db.lockMutation(attempt, false)
-	defer func() { db.unlockMutation(before, input.committed) }()
+func (db *DB) commitStagedInput(ctx context.Context, input *stagedInput, attempt *commitstats.Attempt) (result error) {
+	previousActive := db.lockMutation(attempt)
+	defer func() { db.unlockMutation(previousActive, input.committed) }()
 	if err := errors.Join(ctx.Err(), db.health()); err != nil {
 		return operationError(stagedApplyOp, "admission", err)
 	}
@@ -322,18 +220,12 @@ func (db *DB) commitStagedInput(ctx context.Context, input *stagedInput, data *s
 	if db.layoutRemapping {
 		return operationError(stagedApplyOp, "admission", ErrBusy)
 	}
-	if data.acquire != nil {
-		if err := db.acquireStagedDataLease(ctx, input, data); err != nil {
-			return &OpError{Operation: stagedApplyOp, Phase: "data-admission", Outcome: NotApplied, Err: err}
-		}
-	}
 	appendBatch, err := db.store.BeginStagedAppend()
 	if err != nil {
 		return operationError(stagedApplyOp, "prepare", err)
 	}
 	defer func() {
 		if err := appendBatch.Discard(); err != nil {
-			data.unresolved = !input.committed
 			result = stagedCleanup(result, input.committed, err)
 		}
 	}()
@@ -346,7 +238,6 @@ func (db *DB) commitStagedInput(ctx context.Context, input *stagedInput, data *s
 	defer attempt.Stop()
 	stats := stagedWriteStats{segments: make(map[*storage.DataSegment]stagedSegmentStats)}
 	metadata := db.store.StagedCatalogBytes()
-	tail := db.store.StagedTailBytes()
 	var outputAllowance uint64
 	attempt.Begin(commitstats.DataAppend)
 	if err := input.replay(ctx, db.opts.MaxRecordBytes, func(kind uint8, key, value []byte) error {
@@ -366,7 +257,7 @@ func (db *DB) commitStagedInput(ctx context.Context, input *stagedInput, data *s
 			if err != nil {
 				return err
 			}
-			headroom := spaceAdd(db.cleanerWriteReserve(), spaceAdd(metadata, tail+4*4096))
+			headroom := spaceAdd(db.cleanerWriteReserve(), spaceAdd(metadata, 4*4096))
 			outputAllowance = available - min(available, headroom)
 		}
 		// Charge at most one new DATA header per surviving record. A final
@@ -413,7 +304,6 @@ func (db *DB) commitStagedInput(ctx context.Context, input *stagedInput, data *s
 		if fault == nil || fault.Outcome != Committed {
 			if fault != nil {
 				attempt.SetOutcome(commitOutcome(fault.Outcome))
-				data.unresolved = fault.Outcome == Unknown
 			}
 			db.storageFailure(publishedErr)
 			return operationError(stagedApplyOp, "publication", publishedErr)
@@ -511,10 +401,13 @@ func (s *stagedWriteStats) publish(db *DB, addedSegments, sealedBefore int) {
 	db.stats.LiveKeys = db.stats.LiveKeys - s.oldKeys + s.newKeys
 	db.stats.LiveRecordBytes = db.stats.LiveRecordBytes - s.oldBytes + s.newBytes
 	db.stats.TombstoneBytes += s.tombstone
-	db.stats.SelectedDataBytes += s.selected
+	db.stats.SelectedSegments += uint64(addedSegments)
+	db.stats.SelectedDataBytes += s.selected + uint64(addedSegments)*format.SegmentHeaderBytes
 	db.stats.WrittenRecords += s.records
 	db.maxSeenValueBytes = max(db.maxSeenValueBytes, s.maxValue)
 	db.cache.Clear()
 	db.purgeCleanIndexPages()
-	db.countWriteCommit(uint64(addedSegments))
+	// Segment counts are already updated for the whole group, including
+	// replacement of an empty previous active file.
+	db.countWriteCommit(db.store.Current.ActiveID)
 }

@@ -22,9 +22,6 @@ func (c Catalog) ActiveEntry(current Frontier) (CatalogEntry, error) {
 		if entry.HasPhysicalFile() && entry.ID == current.ManifestID {
 			return CatalogEntry{}, bad("catalog and data file share an ID")
 		}
-		if entry.PhysicalBlocks != 0 && !current.Reserve.Enabled() {
-			return CatalogEntry{}, bad("padded log requires a publication reserve")
-		}
 	}
 	sealedThrough := c.SealedThroughSequence()
 	if sealedThrough > current.LastUserSequence || current.ActiveCommittedEndOffset < SegmentHeaderBytes {

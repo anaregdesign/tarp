@@ -86,8 +86,7 @@ func validStagedCatalogAppend(prior format.Catalog, entries CatalogEntries, edit
 	}
 	previous := prior.ActiveID - 1
 	for _, entry := range next.Entries {
-		if entry.Kind != format.RawLogKind || entry.ID <= previous || entry.ID >= next.ActiveID ||
-			entry.PhysicalBlocks != 0 && entry.ID != prior.ActiveID {
+		if entry.Kind != format.RawLogKind || entry.ID <= previous || entry.ID >= next.ActiveID {
 			return false
 		}
 		previous = entry.ID

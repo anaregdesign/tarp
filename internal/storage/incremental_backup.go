@@ -89,7 +89,7 @@ func IncrementalBackup(ctx context.Context, capture *Capture, cfg Config, fs *IO
 			returned = errors.Join(returned, cleanStage(fs, stage, incrementalPoint))
 		}
 	}()
-	meta, err := writeBackupMetadata(capture, cfg, fs, stage, incrementalPoint+".metadata", nil)
+	meta, err := writeBackupMetadata(capture, cfg, fs, stage, incrementalPoint+".metadata")
 	if err != nil {
 		return result, err
 	}

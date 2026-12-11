@@ -9,7 +9,6 @@ import (
 
 	"github.com/anaregdesign/tarp/internal/cache"
 	"github.com/anaregdesign/tarp/internal/index"
-	"github.com/anaregdesign/tarp/internal/platform"
 )
 
 type tree struct {
@@ -32,27 +31,17 @@ type tree struct {
 
 // NewIn puts all disk workspace for the derived index on the chosen filesystem.
 func NewIn(dir string, budget int64) (index.Backend, error) {
-	return newTree(dir, budget, nil, nil)
+	return newTree(dir, budget, nil)
 }
 
 // NewInWithPool attaches a shared clean-page pool while keeping dirty pages and
 // scratch spill strictly DB-local.
 func NewInWithPool(dir string, budget int64, pool *cache.PoolPageSpace) (index.Backend, error) {
-	return newTree(dir, budget, nil, pool)
+	return newTree(dir, budget, pool)
 }
 
-// NewWithScratch backs the runtime pager and its private files with an arena.
-func NewWithScratch(budget int64, open func() (platform.ScratchFile, error)) (index.Backend, error) {
-	return newTree("", budget, open, nil)
-}
-
-// NewWithScratchWithPool backs the runtime pager with an arena and a shared clean-page pool.
-func NewWithScratchWithPool(budget int64, open func() (platform.ScratchFile, error), pool *cache.PoolPageSpace) (index.Backend, error) {
-	return newTree("", budget, open, pool)
-}
-
-func newTree(dir string, budget int64, open func() (platform.ScratchFile, error), pool *cache.PoolPageSpace) (index.Backend, error) {
-	p, err := newPager(dir, budget, open)
+func newTree(dir string, budget int64, pool *cache.PoolPageSpace) (index.Backend, error) {
+	p, err := newPager(dir, budget)
 	if err != nil {
 		if pool != nil {
 			pool.Close()

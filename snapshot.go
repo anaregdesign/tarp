@@ -59,28 +59,6 @@ func (s *Snapshot) GetAppendContext(ctx context.Context, dst, key []byte) ([]byt
 	return (*engine.Snapshot)(s).GetAppendContext(ctx, dst, key)
 }
 
-// GetContextWithAdmission reads an independently owned value. After finding
-// key in the snapshot, it calls admit with the exact encoded value byte count
-// before reading the DATA record or copying a cached value. An empty value
-// calls admit with zero bytes. A missing key never calls admit. A refusal is
-// returned unchanged without materializing the value.
-//
-// The callback runs synchronously without DB locks. The caller owns its
-// reservation, including release if the read fails after admission. Key lookup,
-// DATA verification and repair use their usual Tarp workspaces. Admitted reads
-// may reuse existing cache entries but do not fill the cache on misses.
-func (s *Snapshot) GetContextWithAdmission(ctx context.Context, key []byte, admit func(valueBytes int64) error) ([]byte, error) {
-	return (*engine.Snapshot)(s).GetContextWithAdmission(ctx, key, admit)
-}
-
-// GetDataWithAdmission follows [Snapshot.GetContextWithAdmission]'s admission
-// and ownership contract and always verifies the captured DATA record. It
-// neither looks up nor fills the Value cache. Use it to validate stored bytes
-// even when the current revision has a cached value.
-func (s *Snapshot) GetDataWithAdmission(ctx context.Context, key []byte, admit func(valueBytes int64) error) ([]byte, error) {
-	return (*engine.Snapshot)(s).GetDataWithAdmission(ctx, key, admit)
-}
-
 // BatchGet reads keys from this snapshot in input order. It enforces
 // [MaxBatchGetEntries] and Options.MaxBatchGetValueBytes identically to [DB.BatchGet].
 func (s *Snapshot) BatchGet(keys [][]byte) ([]BatchResult, error) {
@@ -119,19 +97,6 @@ func (s *Snapshot) KeysPrefix(ctx context.Context, prefix []byte) iter.Seq2[[]by
 // [WithReverse] is passed, without reading DATA segments.
 func (s *Snapshot) KeysRange(ctx context.Context, lower, upper []byte, opts ...ScanOption) iter.Seq2[[]byte, error] {
 	return (*engine.Snapshot)(s).KeysRange(ctx, lower, upper, isReverseScan(opts))
-}
-
-// KeysRangeWithAdmission visits owned keys in the same order and bounds
-// as [Snapshot.KeysRange]. Before reconstructing an ordered key or copying
-// it into the result, it calls admit with its exact byte width. Returning
-// an error stops the scan and yields that error unchanged.
-//
-// Both callbacks run without storage locks or a B+tree read permit. The
-// caller owns the reservation through its last use of the yielded key,
-// including release if the scan stops after admission and before yield.
-// Key discovery and validation may read index pages before admission.
-func (s *Snapshot) KeysRangeWithAdmission(ctx context.Context, lower, upper []byte, admit func(keyBytes int) error, opts ...ScanOption) iter.Seq2[[]byte, error] {
-	return (*engine.Snapshot)(s).KeysRangeWithAdmission(ctx, lower, upper, isReverseScan(opts), admit)
 }
 
 // Close rejects subsequent reads and scans with [ErrClosed]. It releases the

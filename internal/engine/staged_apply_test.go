@@ -1,12 +1,10 @@
 package engine
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"maps"
 	"strings"
-	"sync/atomic"
 	"syscall"
 	"testing"
 
@@ -132,26 +130,8 @@ func TestStagedApplySelectorFailurePreservesWholeCommit(t *testing.T) {
 				}
 			}
 
-			releases := 0
-			acquire := func(_ context.Context, scratch syscall.RawConn, _ uint64) (func(), error) {
-				if err := scratch.Control(func(uintptr) {}); err != nil {
-					t.Fatalf("acquiring lease without a live scratch fd: %v", err)
-				}
-				return func() {
-					// Probe the internal connection only to assert Tarp has
-					// already closed it before returning the lease.
-					called := false
-					if err := scratch.Control(func(uintptr) { called = true }); err == nil || called {
-						t.Errorf("releasing lease before closing scratch: %v", err)
-					}
-					releases++
-				}, nil
-			}
 			armed = true
-			err := db.ApplyStagedWithInputLease(t.Context(), mutations, 1024, acquire)
-			if releases != 1 {
-				t.Fatalf("failed selector released the input lease %d times", releases)
-			}
+			err := db.ApplyStaged(t.Context(), mutations)
 			var op *OpError
 			if armed || !errors.Is(err, ErrNoSpace) || !errors.As(err, &op) || op.Outcome != tc.outcome {
 				t.Fatalf("injected error returned %v, want %s", err, tc.outcome)
@@ -169,11 +149,8 @@ func TestStagedApplySelectorFailurePreservesWholeCommit(t *testing.T) {
 				if _, err := old.Get([]byte("c")); !errors.Is(err, ErrNotFound) {
 					t.Fatalf("old selection exposes new key: %v", err)
 				}
-				if err := db.ApplyStagedWithInputLease(t.Context(), mutations, 1024, acquire); err != nil {
+				if err := db.ApplyStaged(t.Context(), mutations); err != nil {
 					t.Fatalf("retry failed: %v", err)
-				}
-				if releases != 2 {
-					t.Fatalf("committed retry released the input lease %d times total", releases)
 				}
 				checkStatsAgainstReplay(t, db)
 			} else {
@@ -195,143 +172,6 @@ func TestStagedApplySelectorFailurePreservesWholeCommit(t *testing.T) {
 				wantValue(t, reopened, key, value)
 			}
 			checkStatsAgainstReplay(t, reopened)
-		})
-	}
-}
-
-func TestStagedDataLeaseKeepsUnresolvedChargeThroughRecovery(t *testing.T) {
-	for _, tc := range []struct {
-		name, fail, cleanup string
-		outcome             Outcome
-		resolved, selected  bool
-	}{
-		{name: "committed", resolved: true, selected: true},
-		{name: "lease refused", fail: "acquire", outcome: NotApplied, resolved: true},
-		{name: "candidate removed", fail: "staged.current.write:before", outcome: NotApplied, resolved: true},
-		{name: "candidate unlink failed", fail: "staged.current.write:before", cleanup: "staged.discard.data:before", outcome: NotApplied},
-		{name: "cleanup sync failed", fail: "staged.data.sync:after", cleanup: "staged.discard.dirsync:after", outcome: NotApplied},
-		{name: "uncertain old selector", fail: "staged.current.rename:before", outcome: Unknown},
-		{name: "uncertain new selector", fail: "staged.current.rename:after", outcome: Unknown, selected: true},
-		{name: "known commit with late error", fail: "staged.old-active.close:after", outcome: Committed, resolved: true, selected: true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			writeErr := errors.New("write failure")
-			cleanupErr := errors.New("cleanup failure")
-			var armed, cleanupArmed, held atomic.Bool
-			var dataWritten atomic.Int64
-			var dir string
-			var initialFiles map[string]string
-			candidateFiles := make(map[string]bool)
-			fs := &storage.IO{
-				Hook: func(point string) error {
-					if point == "staged.data.sync:before" {
-						for name := range directoryBytes(t, dir) {
-							if _, existed := initialFiles[name]; strings.HasPrefix(name, "DATA-") && !existed {
-								candidateFiles[name] = true
-							}
-						}
-					}
-					if strings.HasPrefix(point, "staged.") && !held.Load() {
-						t.Errorf("reservation released during %s", point)
-					}
-					if point == tc.fail && armed.CompareAndSwap(true, false) {
-						return writeErr
-					}
-					if point == tc.cleanup && cleanupArmed.CompareAndSwap(true, false) {
-						return cleanupErr
-					}
-					return nil
-				},
-				Wrote: func(point string, bytes int) {
-					if point == "staged.data.write" {
-						if !held.Load() {
-							t.Error("candidate DATA written without lease")
-						}
-						dataWritten.Add(int64(bytes))
-					}
-				},
-			}
-			options := testOptions()
-			db := newTestDBWithHooks(t, options, fs, parkedMaintenance())
-			dir = db.store.Dir
-			mustPut(t, db, "prior", "keep")
-			initialFiles = directoryBytes(t, dir)
-			armed.Store(tc.fail != "" && tc.fail != "acquire")
-			cleanupArmed.Store(tc.cleanup != "")
-			finishes := 0
-			value := strings.Repeat("v", 72)
-			err := db.ApplyStagedWithLeases(t.Context(), func(yield func(MixedOp, error) bool) {
-				if yield(MixedOp{Key: []byte("a"), Value: []byte(value)}, nil) {
-					yield(MixedOp{Key: []byte("b"), Value: []byte(value)}, nil)
-				}
-			}, StagedApplyLeases{AcquireData: func(_ context.Context, _ syscall.RawConn, maxBytes, maxFiles uint64) (func(bool), error) {
-				if dataWritten.Load() != 0 || !maps.Equal(initialFiles, directoryBytes(t, dir)) {
-					t.Error("candidate DATA existed before its lease")
-				}
-				if maxBytes != 2*(64+48+1+72) || maxFiles != 2 {
-					t.Errorf("DATA bounds = %d/%d", maxBytes, maxFiles)
-				}
-				held.Store(true)
-				finish := func(resolved bool) {
-					finishes++
-					if resolved != tc.resolved {
-						t.Errorf("DATA resolved = %t; want %t", resolved, tc.resolved)
-					}
-					if resolved {
-						held.Store(false)
-					}
-				}
-				if tc.fail == "acquire" {
-					return finish, writeErr
-				}
-				return finish, nil
-			}})
-			if finishes != 1 || armed.Load() || cleanupArmed.Load() || held.Load() == tc.resolved {
-				t.Fatalf("fault or custody mismatch, finish=%d, held=%t, err=%v", finishes, held.Load(), err)
-			}
-			if tc.fail == "" {
-				if err != nil {
-					t.Fatal(err)
-				}
-			} else {
-				var op *OpError
-				if !errors.As(err, &op) || op.Outcome != tc.outcome || !errors.Is(err, writeErr) ||
-					(tc.cleanup != "" && !errors.Is(err, cleanupErr)) {
-					t.Fatalf("unexpected outcome: %v; want %s", err, tc.outcome)
-				}
-			}
-			if tc.fail == "acquire" && dataWritten.Load() != 0 {
-				t.Fatal("DATA bytes were written despite refusing the lease")
-			}
-			if tc.outcome == NotApplied && tc.resolved && !maps.Equal(initialFiles, directoryBytes(t, dir)) {
-				t.Fatal("resolved failure retained candidate files")
-			}
-			if err := db.Close(); err != nil && tc.outcome != Unknown {
-				t.Fatalf("close: %v", err)
-			}
-			reopened, err := openDB(t.Context(), dir, options, true, false, nil, parkedMaintenance())
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer reopened.Close()
-			wantValue(t, reopened, "prior", "keep")
-			for _, key := range []string{"a", "b"} {
-				if tc.selected {
-					wantValue(t, reopened, key, value)
-				} else if _, err := reopened.Get([]byte(key)); !errors.Is(err, ErrNotFound) {
-					t.Fatalf("reopen after unpublished DATA exposes %q: %v", key, err)
-				}
-			}
-			if !tc.selected {
-				for name := range directoryBytes(t, dir) {
-					if candidateFiles[name] {
-						t.Fatalf("reopen retained unselected DATA: %s", name)
-					}
-				}
-			}
-			if !tc.resolved && !held.Swap(false) {
-				t.Error("caller lost custody before validated reopen")
-			}
 		})
 	}
 }
