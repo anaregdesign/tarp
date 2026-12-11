@@ -55,7 +55,7 @@ type DB struct {
 	closing          bool
 	closed           chan struct{}
 	closeErr         error
-	backup           atomic.Bool
+	backup           atomic.Pointer[PreparedBackup]
 	manualCheckpoint atomic.Bool // Compact or CheckpointIndex has reserved the maintenance slot.
 
 	// Keep the snapshot after the fields shared by Get and lifecycle admission.
@@ -572,6 +572,7 @@ func (db *DB) applyMutation(kind uint8, entry ownedMutation, loc, old storage.Lo
 // Close rejects new calls, waits for admitted calls and releases ownership last.
 // Repeated/concurrent calls return the same cached result. It can wait for a
 // slow maintenance destination; give Backup/Compact cancellable contexts.
+// An unused prepared backup is released without waiting for its caller.
 func (db *DB) Close() error {
 	db.life.Lock()
 	if db.closing {
@@ -585,6 +586,9 @@ func (db *DB) Close() error {
 	db.parity.cancel()
 	for db.active != 0 {
 		db.cond.Wait()
+	}
+	if b := db.backup.Load(); b != nil {
+		b.release()
 	}
 	db.life.Unlock()
 	<-db.cleaner.done

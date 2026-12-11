@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"syscall"
@@ -105,9 +106,52 @@ type BackupInspectionError struct{ Err error }
 func (e *BackupInspectionError) Error() string { return e.Err.Error() }
 func (e *BackupInspectionError) Unwrap() error { return e.Err }
 
-func Backup(ctx context.Context, capture *Capture, cfg Config, fs *IO, destination string, yield func() error, newIndex func() (index.Backend, error), beforePublish func() error) (returned error) {
+// BackupImage contains the metadata and exact DATA extents of one native
+// image. The caller retains the capture's pins until copying has finished.
+type BackupImage struct {
+	capture      *Capture
+	metadata     backupMetadata
+	descriptor   []byte
+	encodedBytes uint64
+}
+
+func NewBackupImage(ctx context.Context, capture *Capture, cfg Config) (*BackupImage, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	metadata, meta := prepareBackupMetadata(capture, cfg)
+	for _, captured := range capture.Segments {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		meta.Files = append(meta.Files, backupDataFile(capture, captured))
+	}
+	descriptor := format.EncodeBackup(meta)
+	size := uint64(len(descriptor))
+	for _, f := range meta.Files {
+		if f.Bytes < 0 || uint64(f.Bytes) > math.MaxUint64-size {
+			return nil, errors.New("storage: backup image size is not representable")
+		}
+		size += uint64(f.Bytes)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return &BackupImage{capture: capture, metadata: metadata, descriptor: descriptor, encodedBytes: size}, nil
+}
+
+func (b *BackupImage) EncodedBytes() uint64 { return b.encodedBytes }
+
+func (b *BackupImage) CopyTo(ctx context.Context, fs *IO, destination string, yield func() error, newIndex func() (index.Backend, error), beforePublish func() error) (returned error) {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	capture := b.capture
 	target, err := destinationPath(filepath.Dir(capture.Segments[0].Segment.Path), destination)
 	if err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
 		return err
 	}
 	stage, err := os.MkdirTemp(filepath.Dir(target), ".tarp-backup-")
@@ -120,8 +164,7 @@ func Backup(ctx context.Context, capture *Capture, cfg Config, fs *IO, destinati
 			returned = errors.Join(returned, cleanStage(fs, stage, "backup"))
 		}
 	}()
-	meta, err := writeBackupMetadata(capture, cfg, fs, stage, "backup.metadata")
-	if err != nil {
+	if err := b.metadata.write(fs, stage, "backup.metadata"); err != nil {
 		return err
 	}
 	buffer := make([]byte, 32<<10)
@@ -142,11 +185,9 @@ func Backup(ctx context.Context, capture *Capture, cfg Config, fs *IO, destinati
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		entry, err := copySegment(ctx, capture, captured, builder.apply, stage, fs, stream, buffer)
-		if err != nil {
+		if _, err := copySegment(ctx, capture, captured, builder.apply, stage, fs, stream, buffer); err != nil {
 			return err
 		}
-		meta.Files = append(meta.Files, entry)
 	}
 	if err := builder.finishValidation(); err != nil {
 		return err
@@ -164,11 +205,11 @@ func Backup(ctx context.Context, capture *Capture, cfg Config, fs *IO, destinati
 		if err := beforePublish(); err != nil {
 			return &BackupInspectionError{Err: err}
 		}
-		if err := ctx.Err(); err != nil {
-			return err
-		}
 	}
-	if err := fs.NewFile(filepath.Join(stage, "BACKUP"), format.EncodeBackup(meta), "backup.manifest"); err != nil {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := fs.NewFile(filepath.Join(stage, "BACKUP"), b.descriptor, "backup.manifest"); err != nil {
 		return err
 	}
 	err = publishDirectory(ctx, fs, stage, target, "backup")
@@ -176,24 +217,41 @@ func Backup(ctx context.Context, capture *Capture, cfg Config, fs *IO, destinati
 	return err
 }
 
-func writeBackupMetadata(capture *Capture, cfg Config, fs *IO, stage, point string) (format.Backup, error) {
+type backupMetadata [2]struct {
+	name string
+	data []byte
+}
+
+func prepareBackupMetadata(capture *Capture, cfg Config) (backupMetadata, format.Backup) {
 	frontier, manifest := capture.PortableCatalog()
 	meta := format.Backup{UUID: frontier.UUID, LastUserSequence: frontier.LastUserSequence, CheckpointCutoffSequence: capture.Catalog.CheckpointCutoffSequence,
 		SourceMaxRecordBytes: cfg.MaxRecordBytes}
-	files := [...]struct {
-		name string
-		data []byte
-	}{
+	files := backupMetadata{
 		{"CURRENT", format.EncodeFrontier(frontier)},
 		{ManifestName(frontier.UUID, frontier.ManifestID), manifest},
 	}
 	for _, file := range files {
-		if err := fs.NewFile(filepath.Join(stage, file.name), file.data, point); err != nil {
-			return format.Backup{}, err
-		}
 		meta.Files = append(meta.Files, format.BackupFile{Name: file.name, Bytes: int64(len(file.data)), Digest: sha256.Sum256(file.data)})
 	}
-	return meta, nil
+	return files, meta
+}
+
+func (files backupMetadata) write(fs *IO, stage, point string) error {
+	for _, file := range files {
+		if err := fs.NewFile(filepath.Join(stage, file.name), file.data, point); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func backupDataFile(capture *Capture, captured CapturedSegment) format.BackupFile {
+	entry := captured.Entry
+	digest := entry.DataFileDigest
+	if entry.ID == capture.Current.ActiveID {
+		digest = capture.activeDigest
+	}
+	return format.BackupFile{Name: DataName(capture.Current.UUID, entry.ID), Bytes: entry.Bytes, Digest: digest}
 }
 
 // backupReaderAt observes physical payload reads after the segment header.
@@ -239,7 +297,8 @@ func copySegment(ctx context.Context, capture *Capture, captured CapturedSegment
 		return entry, selectedReadFailure(captured.Entry.ID, &SourceError{Err: err})
 	}
 	defer func() { returned = errors.Join(returned, src.Close()) }()
-	name := DataName(capture.Current.UUID, captured.Segment.ID)
+	file := backupDataFile(capture, captured)
+	name := file.Name
 	dst, err := os.OpenFile(filepath.Join(stage, name), os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
 	if err != nil {
 		return entry, err
@@ -286,7 +345,7 @@ func copySegment(ctx context.Context, capture *Capture, captured CapturedSegment
 	var digest [sha256.Size]byte
 	h.Sum(digest[:0])
 	if captured.Segment.ID == capture.Current.ActiveID {
-		if digest != capture.activeDigest {
+		if digest != file.Digest {
 			return entry, selectedReadFailure(captured.Entry.ID, fmt.Errorf("%s: %w: active DATA digest", name, ErrCorrupt))
 		}
 	} else {
@@ -297,8 +356,7 @@ func copySegment(ctx context.Context, capture *Capture, captured CapturedSegment
 	if err := fs.Sync(dst, "backup.file.sync"); err != nil {
 		return entry, err
 	}
-	entry = format.BackupFile{Name: name, Bytes: captured.Entry.Bytes, Digest: digest}
-	return entry, nil
+	return file, nil
 }
 
 func existingDirectoryPath(ctx context.Context, source string) (string, error) {

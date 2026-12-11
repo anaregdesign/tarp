@@ -35,7 +35,7 @@ func TestBackupCanceledWaitingForWriterSkipsDestinationIO(t *testing.T) {
 	mustPut(t, db, "key", "value")
 	parent := t.TempDir()
 	dest := filepath.Join(parent, "backup")
-	cancelMaintenanceWaitingForWriter(t, db, db.backup.Load, func(ctx context.Context) error {
+	cancelMaintenanceWaitingForWriter(t, db, func() bool { return db.backup.Load() != nil }, func(ctx context.Context) error {
 		return db.Backup(ctx, dest)
 	})
 	if len(backupIO) != 0 {
@@ -50,6 +50,126 @@ func TestBackupCanceledWaitingForWriterSkipsDestinationIO(t *testing.T) {
 	}
 	if _, err := VerifyBackup(t.Context(), dest); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestPreparedBackupAbandonmentDoesNotStage(t *testing.T) {
+	for _, mode := range []string{"explicit close", "canceled copy", "owner close"} {
+		t.Run(mode, func(t *testing.T) {
+			var backupIO atomic.Int32
+			fs := &storage.IO{Hook: func(point string) error {
+				if strings.HasPrefix(point, "backup.") {
+					backupIO.Add(1)
+				}
+				return nil
+			}}
+			db := newTestDBWithHooks(t, testOptions(), fs, parkedMaintenance())
+			mustPut(t, db, "key", "value")
+			segment := testLoc(t, db, "key").Segment
+			parent := t.TempDir()
+			destination := filepath.Join(parent, "backup")
+			ctx := t.Context()
+			backup, err := db.PrepareBackup(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer backup.Close()
+			if !segment.HasRetentionPin() || backupIO.Load() != 0 {
+				t.Fatal("prepare did not pin the cut without backup I/O")
+			}
+			if err := db.Backup(ctx, destination); !errors.Is(err, ErrBusy) {
+				t.Fatalf("ordinary backup did not honor the prepared slot: %v", err)
+			}
+			switch mode {
+			case "explicit close":
+				if err := backup.Close(); err != nil {
+					t.Fatal(err)
+				}
+			case "canceled copy":
+				canceled, cancel := context.WithCancel(ctx)
+				cancel()
+				err := backup.CopyTo(canceled, destination, nil)
+				var op *OpError
+				if !errors.Is(err, context.Canceled) || !errors.As(err, &op) || op.Outcome != NotApplied {
+					t.Fatalf("canceled copy: %v", err)
+				}
+			case "owner close":
+				if err := db.Close(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := backup.CopyTo(ctx, destination, nil); !errors.Is(err, ErrClosed) {
+				t.Fatalf("abandoned capture admitted a copy: %v", err)
+			}
+			entries, err := os.ReadDir(parent)
+			if err != nil || len(entries) != 0 || backupIO.Load() != 0 || segment.HasRetentionPin() {
+				t.Fatalf("abandoned capture leaked stage, I/O, or pins: %v, %v", entries, err)
+			}
+			if mode != "owner close" {
+				if err := db.Backup(ctx, destination); err != nil {
+					t.Fatalf("abandoned capture retained the backup slot: %v", err)
+				}
+			}
+		})
+	}
+}
+
+func TestPreparedBackupKeepsPinsWhileCopyingDuringClose(t *testing.T) {
+	db := newTestDBWithHooks(t, testOptions(), nil, parkedMaintenance())
+	mustPut(t, db, "key", "value")
+	segment := testLoc(t, db, "key").Segment
+	ctx := t.Context()
+	backup, err := db.PrepareBackup(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer backup.Close()
+	inspecting, resume := make(chan struct{}), make(chan struct{})
+	release := sync.OnceFunc(func() { close(resume) })
+	defer release()
+	destination := filepath.Join(t.TempDir(), "backup")
+	copied := make(chan error, 1)
+	go func() {
+		copied <- backup.CopyTo(ctx, destination, func(*Snapshot) error {
+			close(inspecting)
+			<-resume
+			return nil
+		})
+	}()
+	select {
+	case <-inspecting:
+	case err := <-copied:
+		t.Fatalf("copy never reached inspection: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("copy did not reach inspection")
+	}
+	if err := backup.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := backup.CopyTo(ctx, destination, nil); !errors.Is(err, ErrBusy) {
+		t.Fatalf("second copy admitted while inspecting: %v", err)
+	}
+	closed := make(chan error, 1)
+	go func() { closed <- db.Close() }()
+	select {
+	case <-db.cleaner.done: // DB.Close has started and signaled worker shutdown.
+	case <-time.After(5 * time.Second):
+		t.Fatal("DB.Close did not start")
+	}
+	select {
+	case err := <-closed:
+		t.Fatalf("DB.Close returned before the copy finished: %v", err)
+	default:
+	}
+	if !segment.HasRetentionPin() {
+		t.Fatal("Close released the copy's source while inspecting")
+	}
+	release()
+	if err := <-copied; err != nil {
+		t.Fatal(err)
+	}
+	if err := <-closed; err != nil || segment.HasRetentionPin() {
+		t.Fatalf("Close did not drain and release the captured source: %v", err)
 	}
 }
 
@@ -769,6 +889,22 @@ func backupRangeDigest(snapshot *Snapshot, ctx context.Context) ([sha256.Size]by
 }
 
 func TestBackupWithSnapshotClosesBorrowedViewOnFailure(t *testing.T) {
+	testBackupClosesBorrowedViewOnFailure(t, (*DB).BackupWithSnapshot)
+}
+
+func TestPreparedBackupClosesBorrowedViewOnFailure(t *testing.T) {
+	testBackupClosesBorrowedViewOnFailure(t, func(db *DB, ctx context.Context, dest string, inspect func(*Snapshot) error) error {
+		backup, err := db.PrepareBackup(ctx)
+		if err != nil {
+			return err
+		}
+		defer backup.Close()
+		return backup.CopyTo(ctx, dest, inspect)
+	})
+}
+
+func testBackupClosesBorrowedViewOnFailure(t *testing.T, run func(*DB, context.Context, string, func(*Snapshot) error) error) {
+	t.Helper()
 	for _, tc := range []struct {
 		name          string
 		hook          string
@@ -802,7 +938,7 @@ func TestBackupWithSnapshotClosesBorrowedViewOnFailure(t *testing.T) {
 			defer cancel()
 			var snapshot *Snapshot
 			var calls int
-			err := db.BackupWithSnapshot(ctx, dest, func(s *Snapshot) error {
+			err := run(db, ctx, dest, func(s *Snapshot) error {
 				snapshot = s
 				calls++
 				switch tc.want {
@@ -814,7 +950,12 @@ func TestBackupWithSnapshotClosesBorrowedViewOnFailure(t *testing.T) {
 				}
 				return nil
 			})
-			if !errors.Is(err, tc.want) || calls != tc.callbackCalls {
+			outcome := NotApplied
+			if tc.published {
+				outcome = Unknown
+			}
+			var op *OpError
+			if !errors.Is(err, tc.want) || !errors.As(err, &op) || op.Outcome != outcome || calls != tc.callbackCalls {
 				t.Fatalf("backup error %v, inspect called %d times", err, calls)
 			}
 			if snapshot != nil {
@@ -1012,15 +1153,42 @@ func TestBackupRepairsMultipleSealedFilesAndRetainsOriginalCut(t *testing.T) {
 	damageProtectedTail(t, db)
 	mustPut(t, db, "b", "second")
 	second := damageProtectedTail(t, db)
+	prepared, err := db.PrepareBackup(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer prepared.Close()
 	inject.Store(true)
 	dir := t.TempDir()
 	backup := filepath.Join(dir, "backup")
-	if err := db.Backup(t.Context(), backup); err != nil {
+	inspected := 0
+	if err := prepared.CopyTo(t.Context(), backup, func(s *Snapshot) error {
+		inspected++
+		if s.Sequence() != second.LastSequence {
+			return fmt.Errorf("inspection after repair saw sequence %d; want %d", s.Sequence(), second.LastSequence)
+		}
+		return nil
+	}); err != nil {
 		t.Fatal(err)
 	}
 	info, err := VerifyBackup(t.Context(), backup)
-	if err != nil || info.LastUserSequence != second.LastSequence || info.LiveKeys != 2 {
-		t.Fatalf("backup after repair: %+v, %v", info, err)
+	if err != nil || info.LastUserSequence != second.LastSequence || info.LiveKeys != 2 || inspected != 1 {
+		t.Fatalf("backup after repair: %+v, %v, inspection calls %d", info, err, inspected)
+	}
+	files, err := os.ReadDir(backup)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var actualBytes uint64
+	for _, file := range files {
+		st, err := file.Info()
+		if err != nil {
+			t.Fatal(err)
+		}
+		actualBytes += uint64(st.Size())
+	}
+	if actualBytes != prepared.EncodedBytes() {
+		t.Fatalf("repair retries changed the encoded size: %d != %d", actualBytes, prepared.EncodedBytes())
 	}
 	if names, err := os.ReadDir(dir); err != nil || len(names) != 1 {
 		t.Fatalf("discarded staging directories remain: %v, %v", names, err)

@@ -61,6 +61,8 @@
 //
 // Use [DB.Backup] to capture a consistent copy while an application keeps
 // writing. [DB.BackupWithSnapshot] provides a read view of the exact backup cut.
+// [DB.PrepareBackup] reports that cut's encoded image size before starting
+// a destination copy.
 // [VerifyBackup] checks the backup and reports its size requirements.
 // [Restore] publishes a new, closed database at a fresh destination. During
 // v0 each revision reads and writes its current database and backup formats.

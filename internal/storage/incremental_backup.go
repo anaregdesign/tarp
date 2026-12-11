@@ -89,8 +89,8 @@ func IncrementalBackup(ctx context.Context, capture *Capture, cfg Config, fs *IO
 			returned = errors.Join(returned, cleanStage(fs, stage, incrementalPoint))
 		}
 	}()
-	meta, err := writeBackupMetadata(capture, cfg, fs, stage, incrementalPoint+".metadata")
-	if err != nil {
+	metadata, meta := prepareBackupMetadata(capture, cfg)
+	if err := metadata.write(fs, stage, incrementalPoint+".metadata"); err != nil {
 		return result, err
 	}
 	buffer := make([]byte, 32<<10)
@@ -150,7 +150,7 @@ func (s *incrementalStage) stageDATA(ctx context.Context, captured CapturedSegme
 		entry, err := s.copySegment(ctx, captured)
 		return entry, false, err
 	}
-	entry := format.BackupFile{Name: DataName(s.capture.Current.UUID, captured.Entry.ID), Bytes: captured.Entry.Bytes, Digest: captured.Entry.DataFileDigest}
+	entry := backupDataFile(s.capture, captured)
 	object := fmt.Sprintf("%x-%d", entry.Digest, entry.Bytes)
 	bucket := filepath.Join(s.objects, object[:2])
 	if _, ok := s.buckets[bucket]; !ok {
