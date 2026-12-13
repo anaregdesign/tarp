@@ -47,10 +47,10 @@ func CampaignCases(group string) ([]PowerCase, error) {
 		}
 	}
 	pair("initialize", "init", 1, "lock.sync", "lock.dirsync", "init.parent.sync", "segment.write", "segment.sync",
-		"catalog.write", "catalog.sync", "catalog.dirsync", "current.write", "current.sync", "current.rename", "current.dirsync")
+		"catalog.write", "catalog.sync", "catalog.dirsync", "current.marker.sync", "current.stage.dirsync", "current.rename", "current.dirsync")
 	add("initialize", "init", "operation.ack:after", 1)
 	for _, mode := range []string{"put", "delete"} {
-		pair("mutate", mode, 1, "data.write", "data.sync", "current.write", "current.sync", "current.rename", "current.dirsync")
+		pair("mutate", mode, 1, "data.write", "data.sync", "current.open", "current.rename", "current.dirsync")
 		add("mutate", mode, "operation.ack:after", 1)
 	}
 	for _, mode := range []string{"insert", "reinsert"} {
@@ -58,11 +58,11 @@ func CampaignCases(group string) ([]PowerCase, error) {
 		add("mutate", mode, "operation.ack:after", 1)
 	}
 	pair("mutate", "rotate", 1, "segment.write", "data.write", "segment.sync", "catalog.write", "catalog.sync", "catalog.dirsync",
-		"current.write", "current.sync", "current.rename", "current.dirsync")
+		"current.open", "current.rename", "current.dirsync")
 	add("mutate", "rotate", "operation.ack:after", 1)
 	pair("checkpoint", "compact", 1, "compact.segment.write", "compact.write", "compact.sync", "cleanup.unlink")
 	pair("checkpoint", "compact", 2, "compact.write")
-	for _, point := range []string{"catalog.write", "catalog.sync", "catalog.dirsync", "current.write", "current.sync", "current.rename", "current.dirsync"} {
+	for _, point := range []string{"catalog.write", "catalog.sync", "catalog.dirsync", "current.open", "current.rename", "current.dirsync"} {
 		pair("checkpoint", "compact", 2, point)
 	}
 	add("checkpoint", "compact", "compact.remap:after", 1)
@@ -72,9 +72,9 @@ func CampaignCases(group string) ([]PowerCase, error) {
 	pair("snapshots", "backup", 2, "backup.copy")
 	pair("snapshots", "backup", 3, "backup.copy")
 	add("snapshots", "backup", "operation.ack:after", 1)
-	pair("snapshots", "restore", 1, "restore.copy", "restore.file.sync", "restore.lock.sync", "restore.stage.sync", "restore.rename", "restore.parent.sync")
+	pair("snapshots", "restore", 1, "restore.copy", "restore.file.sync", "restore.current.marker.sync", "restore.current.stage.dirsync", "restore.lock.sync", "restore.stage.sync", "restore.rename", "restore.parent.sync")
 	add("snapshots", "restore", "operation.ack:after", 1)
-	pair("recovery", "recover", 1, "recover.truncate", "recover.sync")
+	pair("recovery", "recover", 1, "recover.current.dirsync", "recover.truncate", "recover.sync")
 	pair("recovery", "overlap", 1, "compact.write", "compact.sync", "cleanup.unlink", "backup.parent.sync")
 	add("recovery", "overlap", "compact.remap:after", 1)
 	add("recovery", "overlap", "operation.ack:after", 1)
@@ -101,7 +101,7 @@ func CampaignCases(group string) ([]PowerCase, error) {
 		}
 	}
 	for _, mode := range []string{"batch-put", "batch-delete", "batch-rotate"} {
-		extended("batches", mode, "data.write", "current.write", "current.sync", "current.rename", "current.dirsync")
+		extended("batches", mode, "data.write", "current.open", "current.rename", "current.dirsync")
 		if mode != "batch-rotate" {
 			extended("batches", mode, "data.sync")
 		}
@@ -114,7 +114,7 @@ func CampaignCases(group string) ([]PowerCase, error) {
 		"staged.current.rename", "staged.current.dirsync", "operation.ack:after")
 	for _, mode := range []string{"clean-single", "clean-group", "clean-repack"} {
 		extended("cleaner", mode, "clean.output.sync", "clean.parity.sync", "clean.parity.rename",
-			"clean.catalog.sync", "clean.catalog.dirsync", "clean.current.sync", "clean.current.rename",
+			"clean.catalog.sync", "clean.catalog.dirsync", "clean.current.open", "clean.current.rename",
 			"clean.current.dirsync", "clean.retire.unlink", "clean.retire.dirsync")
 		extended("cleaner", mode, "operation.ack")
 		extended("cleaner", mode, "clean.remap:after")

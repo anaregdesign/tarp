@@ -26,8 +26,8 @@ func TestProcessCrashRecoveryMatrix(t *testing.T) {
 		occurrence  int
 	}{
 		{"put", "data.write:before", 1}, {"put", "data.write:after", 1},
-		{"put", "data.sync:after", 1}, {"put", "current.write:after", 1},
-		{"put", "current.sync:after", 1}, {"put", "current.rename:before", 1},
+		{"put", "data.sync:after", 1}, {"put", "current.open:before", 1},
+		{"put", "current.open:after", 1}, {"put", "current.rename:before", 1},
 		{"put", "current.rename:after", 1}, {"put", "current.dirsync:after", 1},
 		{"rotate", "segment.write:before", 1}, {"rotate", "data.write:after", 1}, {"rotate", "segment.sync:after", 1},
 		{"rotate", "catalog.write:after", 1}, {"rotate", "catalog.sync:after", 1},
@@ -40,6 +40,7 @@ func TestProcessCrashRecoveryMatrix(t *testing.T) {
 		{"backup", "backup.manifest.sync:after", 1}, {"backup", "backup.rename:after", 1},
 		{"backup", "backup.parent.sync:after", 1},
 		{"restore", "restore.copy:after", 1}, {"restore", "restore.file.sync:after", 1},
+		{"restore", "restore.current.marker.sync:after", 1}, {"restore", "restore.current.stage.dirsync:after", 1},
 		{"restore", "restore.lock.sync:after", 1},
 		{"restore", "restore.stage.sync:after", 1}, {"restore", "restore.rename:after", 1},
 		{"restore", "restore.parent.sync:after", 1},

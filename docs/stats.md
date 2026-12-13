@@ -89,7 +89,7 @@ the writer gate.
 | `prepare` | Engine input validation and staging outside the measured append and publication work. Typed codec work before engine admission is outside this phase. |
 | `data_append` | Encoding and appending DATA to the active segment. On the `staged` path, this includes reading the input spool and staging index changes while building private DATA. |
 | `data_sync` | Sync of the appended DATA. For a staged commit, the observation sums sync times across all its private DATA files. |
-| `current_publication` | Writing and durably publishing CURRENT. On the `staged` path, this includes publishing the catalog that selects the private DATA. |
+| `current_publication` | Opening the CURRENT directory, renaming its marker and syncing the directory. On the `staged` path, this includes publishing the catalog that selects the private DATA. |
 | `rotation` | Creating and making the new active DATA segment durable and publishing its catalog and CURRENT. An ordinary write on the `rotation` path records one aggregate phase in place of the three separate append, sync and publication observations. |
 | `memory_publication` | Preparing cache entries and making the durable changes visible through the in-memory index and counters. |
 

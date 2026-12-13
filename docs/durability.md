@@ -2,6 +2,13 @@
 
 ## Support boundary
 
+The marker protocol in [#226](https://github.com/anaregdesign/tarp/issues/226)
+requires atomic same-directory no-replace rename, names of at least 205 bytes,
+and a filesystem that persists a rename on directory sync. An interrupted
+rename must recover either the old or the new name. Earlier whole-VM results
+predate this protocol. Its power-cut qualification is tracked separately in
+[#168](https://github.com/anaregdesign/tarp/issues/168).
+
 Revision `d89f7b8` passed the extended whole-VM phase matrix:
 1,168 engine cuts and separate cold boots across Go 1.26.11 and 1.27.4,
 including dedicated batch, automatic-cleaner/repacking, ordered-checkpoint,
@@ -101,18 +108,25 @@ For an ordinary mutation:
 1. Reject invalid or oversized input. The caller keeps the input stable through return.
 2. Under the writer gate, own the key and stage its index change at the intended DATA address. Append the record at that address.
 3. Sync the data file.
-4. Completely write and sync a private replacement `CURRENT`.
-5. Rename it over `CURRENT` and sync the directory.
+4. Open the `CURRENT` directory. Atomically rename its existing empty marker to
+   the [canonical name](format.md#commit-frontier-exactly-128-bytes) for the new frontier.
+5. Sync that directory. The marker inode and its empty contents are reused.
 6. For a Put, copy the value for the Value LRU. Publish the prepared index and cache update
    under the state lock, then return nil. Writers waiting for the gate retain
    their callers' input slices.
 
-This conservative protocol normally uses three sync barriers per mutation.
+An ordinary nonrotating commit uses two sync barriers per batch, including
+a batch of one. Before rename, only the old frontier is selected. Between
+rename and a successful directory sync, a crash can leave either complete
+frontier. After sync, the new frontier survives even if the caller has yet to
+receive its acknowledgment. The writer gate covers the entire transition,
+including fail-stop on uncertainty. Online repair serializes its marker
+inspection with the rename to avoid a mixed directory listing.
 There is no asynchronous acknowledgment, disabled-sync setting, or group commit.
 When an append would take a nonempty log past its target (256 MiB by default),
 tarp writes the new segment header and first record, then syncs them together.
-It writes and syncs a catalog edit and syncs the directory before replacing
-`CURRENT`. This one frontier publication selects both the new active log and
+It writes and syncs a catalog edit and syncs the directory before renaming
+the `CURRENT` marker. This one frontier publication selects both the new active log and
 the committed record. Sealing for a full DATA checkpoint instead selects an empty
 active log at the existing sequence. Sequences, generations and file IDs never wrap.
 No record spans files or overwrites previously committed bytes.
@@ -129,7 +143,7 @@ sequences in a single segment. Each write batch accepts up to 65,535 inputs,
 counting all inputs before deduplication. Encoded records must still fit within
 TargetSegmentBytes minus the segment header. If the active file has insufficient
 room, the writer starts a new segment containing the entire batch. A single
-replacement CURRENT publishes its final sequence and offset, after the data
+CURRENT marker rename publishes its final sequence and offset, after the data
 and any new catalog are synced. Memory publication follows durable publication.
 An uncertain commit outcome applies to the entire batch. Reopen and backup
 select either frontier and can never select an intermediate record boundary.
@@ -146,14 +160,14 @@ the bounded pager and the accounting for affected segments. Staging never
 rewrites unchanged DATA.
 
 Every candidate DATA file is synced before the staged catalog append, whose
-directory sync makes the DATA names and MANIFEST durable. One replacement
-CURRENT selects the new active segment, catalog and complete sequence range.
+directory sync makes the DATA names and MANIFEST durable. One CURRENT
+marker rename selects the new active segment, catalog and complete sequence range.
 Previously captured Snapshots retain their old root and DATA pins. New
 Snapshot and point readers see the old view until the index and accounting
 are published together. Known-unpublished candidates are discarded. An
 uncertain selector preserves the candidate files and requires reopen.
 
-An unknown outer signature in an existing `CURRENT` returns
+A regular live `CURRENT` file or an unknown frontier signature returns
 `ErrUnsupportedFormat` before any repair, initialization or cleanup. For the
 supported layout, recovery locks the directory and validates the selected `CURRENT`, its
 SHA-256-bound catalog base and edit chain, each selected segment header and length, and all live
@@ -169,8 +183,11 @@ DATA files must exist. See the [replay rules](format.md#catalog-payload).
 Missing required files and invalid checksums match `ErrCorrupt`.
 Read failures such as permission or device errors preserve the filesystem
 cause for `errors.Is` and `errors.As`.
-Only after that validation may recovery truncate/sync the active suffix
-strictly beyond the committed frontier or delete recognized unselected objects.
+After validation, recovery syncs the `CURRENT` directory. A process may have
+exited just after rename, leaving its choice visible only in the page cache.
+A failed sync stops recovery. Only after a successful sync may recovery truncate
+and sync the active suffix beyond the selected frontier or delete recognized
+unselected objects.
 
 Full replay, `Restore`, and the validation pass of a manual full DATA checkpoint
 read each selected segment sequentially in read-ahead chunks of up to 32 KiB.
@@ -184,12 +201,15 @@ or infer commitment from a plausible final CRC. Missing/truncated/extended
 selected sealed files, unrecognized directory entries and nonregular engine files
 fail explicitly.
 At the database root, cleanup identifies obsolete DATA, catalogs and temporary
-CURRENT files by their UUID-bound names.
+DATA repair files by their UUID-bound names.
 
 A successful new `Open` includes durable directory/lock/catalog initialization.
 The owner syncs the immediate parent even if another caller created the empty
 directory, so existing-but-not-yet-durable directory creation is not overlooked.
-A crash before first successful initialization can leave a nonempty directory
+After the initial DATA and catalog are durable, the owner creates and syncs
+the empty marker in `.tarp-init/`, syncs that directory, renames it exclusively
+to `CURRENT` and syncs the database root. A crash before first successful
+initialization can leave a nonempty directory
 without `CURRENT`; this is an explicit incomplete/corrupt state, not permission
 to erase/reinitialize it. Inspect the unused directory before manually removing
 anything. A small-options reopen failure leaves existing data unchanged.
@@ -281,7 +301,7 @@ the worker discards its staging manifest and rebuilds it once under the gate.
 A repacked log segment covers its inputs' full sequence interval and retains their
 Delete records. Each replacement DATA file and its matching PARITY are verified
 and synced before catalog publication. The catalog reaches stable storage before the
-temporary CURRENT is synced, renamed and directory-synced.
+CURRENT marker is renamed and its directory synced.
 An uncertain publication fail-stops while the writer gate is still held and
 retains both layouts for validated reopen. After durable publication, remapping
 checks file, offset and sequence so later changes win. Reclamation waits for all
@@ -399,9 +419,24 @@ identities, record semantics and sequences of an immutable backup in place.
 It reports the required record and cache limits. BackupInfo.CheckLimits
 compares those requirements with a target configuration in memory.
 Restore enforces the target limits before staging, then independently validates
-the staged image and its size requirements before publishing a new closed
-database with a synced LOCK file. Existing destinations remain untouched. Uncertain output rename/parent sync is reported
+the staged image and its size requirements. The portable CURRENT is a regular
+128-byte file. Restore converts it into a synced marker directory inside the
+private stage before publishing a new closed database with a synced LOCK file. Existing destinations remain untouched. Uncertain output rename/parent sync is reported
 explicitly and does not poison an otherwise healthy source DB.
+
+### Upgrade and rollback
+
+Quiesce writes, take a portable backup with the source release and verify it.
+Close the source database and keep its live directory intact. Verify the backup
+with the target release and restore into a new directory. Open that directory
+with `OpenExisting`, check the expected sequence and application data, then
+switch traffic. A live directory with a regular CURRENT is incompatible.
+There is no in-place upgrade. To roll back, stop writes and use the original
+release with its intact directory. Reconcile or replay writes accepted since
+the cut before resuming service. Keep the new copy until reconciliation
+finishes. Never open it with the earlier binary.
+
+### Offline inspection
 
 `InspectKey` takes exclusive ownership of an existing LOCK with a read-only
 file descriptor. It validates committed DATA using bounded replay windows
@@ -619,7 +654,7 @@ Unexpected entries, including symlinks, cause `ErrCorrupt` and are preserved.
 
 Committed DATA determines the state after a crash. Before writing a single
 mutation or atomic batch, Tarp stages the new locations in a private index
-transaction. The existing DATA and CURRENT syncs
+transaction. The DATA sync, marker rename and CURRENT directory sync
 then establish the commit. Publication switches the index, cache and counters
 together. A failure preparing scratch leaves the selected frontier intact.
 After an uncertain durable publication, reopen to recover the selected state.

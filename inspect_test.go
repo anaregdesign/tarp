@@ -14,6 +14,7 @@ import (
 	"github.com/anaregdesign/tarp"
 	"github.com/anaregdesign/tarp/internal/format"
 	"github.com/anaregdesign/tarp/internal/storage"
+	"github.com/anaregdesign/tarp/internal/testfixture"
 )
 
 func TestInspectKeyMatchesRecoveryWithoutChangingDirectory(t *testing.T) {
@@ -194,10 +195,7 @@ func seedInspectKeys(t *testing.T, db *tarp.DB) {
 
 func inspectActiveDATA(t *testing.T, dir string) string {
 	t.Helper()
-	raw, err := os.ReadFile(filepath.Join(dir, "CURRENT"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	raw := testfixture.FrontierBytes(t, dir)
 	current, err := format.DecodeFrontier(raw)
 	if err != nil {
 		t.Fatal(err)

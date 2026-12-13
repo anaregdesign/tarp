@@ -15,14 +15,7 @@ import (
 func openRefreshFixture(t *testing.T, source *DB) *DB {
 	t.Helper()
 	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "LOCK"), nil, 0600); err != nil {
-		t.Fatal(err)
-	}
-	for name, data := range directoryBytes(t, source.store.Dir) {
-		if err := os.WriteFile(filepath.Join(dir, name), []byte(data), 0600); err != nil {
-			t.Fatal(err)
-		}
-	}
+	writeLiveFixture(t, dir, directoryBytes(t, source.store.Dir))
 	opts := source.opts
 	opts.OpenValidation = Indexed
 	reopened, err := OpenWithHooks(dir, opts, nil, parkedMaintenance())
@@ -41,7 +34,7 @@ func TestRefreshIndexFailureBeforeSelectorKeepsPreviousCheckpoint(t *testing.T) 
 	ctx := t.Context()
 	var armed atomic.Bool
 	fs := &storage.IO{Hook: func(point string) error {
-		if point == "index.current.write:before" && armed.CompareAndSwap(true, false) {
+		if point == "index.current.open:before" && armed.CompareAndSwap(true, false) {
 			return syscall.ENOSPC
 		}
 		return nil

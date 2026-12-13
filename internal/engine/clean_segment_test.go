@@ -226,7 +226,7 @@ func TestUncertainCleanerStopsQueuedWriterBeforeUnlock(t *testing.T) {
 
 func TestCleanStagingFailuresLeaveSelectionAndContentsIntact(t *testing.T) {
 	for _, point := range []string{"clean.copy:after", "clean.output.sync:after", "clean.catalog.write:after",
-		"clean.catalog.sync:after", "clean.catalog.dirsync:after", "clean.current.sync:after"} {
+		"clean.catalog.sync:after", "clean.catalog.dirsync:after", "clean.current.open:after"} {
 		t.Run(point, func(t *testing.T) {
 			var armed atomic.Bool
 			fs := &storage.IO{Hook: func(p string) error {
@@ -435,7 +435,7 @@ func TestCleanCatalogPreparationPreservesForegroundOutcome(t *testing.T) {
 					if armed.CompareAndSwap(true, false) {
 						return syscall.EIO
 					}
-				case "clean.current.write:before":
+				case "clean.current.open:before":
 					published.Store(true)
 				}
 				return nil

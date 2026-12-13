@@ -1,6 +1,10 @@
 # Safe qualification procedure
 
-The [current-engine qualification record](qualification-v1-candidate.md)
+The [CURRENT marker protocol](durability.md#commit-and-recovery) postdates
+the VM results on this page. See [#168](https://github.com/anaregdesign/tarp/issues/168)
+for separate whole-VM qualification.
+
+The [qualification record](qualification-v1-candidate.md)
 checks revision `d89f7b8` with 1,168 accepted engine cuts and cold boots, including
 dedicated batch, automatic-cleaner/repacking, ordered, INDEX, interrupted
 repair and actual private-pager ENOSPC scenarios. Both Go families passed
@@ -209,7 +213,7 @@ key. Only the two complete batch endpoints are accepted: no intermediate
 sequence or mixture of old/new key states is permitted. Batch protocol lines
 are bounded to 1 MiB, journals to 8 MiB and batches to 2,048 witnessed inputs.
 The `staged` group cuts one mixed staged commit across two DATA segments. It
-checks candidate DATA sync, durable MANIFEST preparation, CURRENT replacement
+checks candidate DATA sync, durable MANIFEST preparation, CURRENT marker rename
 and acknowledgment. Both recovery modes validate the complete committed cut.
 The Indexed check must reuse the previous INDEX and replay any selected tail.
 The private-pager fixture stages 1,536 long keys against real guest ENOSPC,
@@ -434,15 +438,18 @@ recovered sequence determines whether its whole effect must be present. It is te
 protocol is deliberately phase-controlled: it is not a general distributed workload
 controller and does not claim arbitrary random-cut intent handshakes.
 
-Sweep before/after points for `data.write`, `data.sync`, `current.write`,
-`current.sync`, `current.rename`, and `current.dirsync`. Additional guest modes:
+Sweep before/after points for `data.write`, `data.sync`, `current.open`,
+`current.rename` and `current.dirsync`. Initialization uses `current.marker.sync`
+and `current.stage.dirsync` before the first rename. Recovery checks
+`recover.current.dirsync` before truncating the tail. The following modes
+exercise additional boundaries.
 
 | Mode | Additional setup/output | Useful boundaries |
 | --- | --- | --- |
 | `rotate` | Acknowledged padding forces the pending Put into a new log | `segment.write`, `data.write`, `segment.sync`, `catalog.write`, `catalog.sync`, `catalog.dirsync`, one frontier publication |
 | `compact` | Seeded obsolete version, no pending logical change | `compact.segment.write`, `compact.write`, `compact.sync`, second `current.rename`, `compact.remap:after`, `cleanup.unlink` |
 | `backup` | Set `TARP_POWERCUT_OUTPUT` to a new external destination | `backup.copy`, `backup.file.sync`, `backup.manifest.sync`, `backup.rename`, `backup.parent.sync` |
-| `restore` | Creates a stable source backup before arming; set new output path | `restore.copy`, `restore.file.sync`, `restore.stage.sync`, `restore.rename`, `restore.parent.sync` |
+| `restore` | Creates a stable source backup before arming; set new output path | `restore.copy`, `restore.file.sync`, `restore.current.marker.sync`, `restore.current.stage.dirsync`, `restore.stage.sync`, `restore.rename`, `restore.parent.sync` |
 
 Use `TARP_POWERCUT_N=2` where the second occurrence is intended (for example
 checkpoint publication after its preliminary rotation). A missing phase is an

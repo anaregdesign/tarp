@@ -47,10 +47,14 @@ func Validate(ctx context.Context, dir string) (*Image, error) {
 
 // readImage decodes the exact frontier and catalog before any index is built.
 func readImage(ctx context.Context, dir string) (*Image, error) {
+	return readImageWith(ctx, dir, readCurrent)
+}
+
+func readImageWith(ctx context.Context, dir string, read func(string) ([]byte, error)) (*Image, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	b, err := readCurrent(filepath.Join(dir, "CURRENT"))
+	b, err := read(filepath.Join(dir, "CURRENT"))
 	if err != nil {
 		return nil, requiredFileError("CURRENT", err)
 	}
@@ -480,7 +484,7 @@ func validateKey(kind uint32, record format.RecordHeader, present bool, prunedTh
 	return nil
 }
 
-func readCurrent(path string) (b []byte, result error) {
+func readBackupCurrent(path string) (b []byte, result error) {
 	fd, err := OpenRegular(path)
 	if err != nil {
 		return nil, err

@@ -97,7 +97,7 @@ func TestStagedApplySelectorFailurePreservesWholeCommit(t *testing.T) {
 		point   string
 		outcome Outcome
 	}{
-		{"staged.current.write:before", NotApplied},
+		{"staged.current.open:before", NotApplied},
 		{"staged.current.rename:after", Unknown},
 	} {
 		t.Run(tc.point, func(t *testing.T) {

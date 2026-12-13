@@ -162,7 +162,9 @@ func (s *Store) repairSealedData(ctx context.Context, uuid [16]byte, entry forma
 }
 
 func (s *Store) checkRepairRoot(uuid [16]byte) error {
+	s.markerMu.Lock()
 	b, err := readCurrent(filepath.Join(s.Dir, "CURRENT"))
+	s.markerMu.Unlock()
 	if err != nil {
 		return err
 	}

@@ -651,7 +651,7 @@ func TestCleanerPublicationCrashMatrix(t *testing.T) {
 		t.Skip("subprocess crash sweep")
 	}
 	for _, phase := range []string{"clean.output.sync", "clean.catalog.sync", "clean.catalog.dirsync",
-		"clean.current.sync", "clean.current.rename", "clean.current.dirsync", "clean.retire.unlink", "clean.retire.dirsync", "clean.remap"} {
+		"clean.current.open", "clean.current.rename", "clean.current.dirsync", "clean.retire.unlink", "clean.retire.dirsync", "clean.remap"} {
 		for _, edge := range []string{":before", ":after"} {
 			if phase == "clean.remap" && edge == ":before" {
 				continue

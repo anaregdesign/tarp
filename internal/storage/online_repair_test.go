@@ -396,7 +396,7 @@ func TestUnavailableReadRequiresVerifiedInputFailure(t *testing.T) {
 				}
 				current := s.Current
 				current.UUID[0] ^= 1
-				if err := os.WriteFile(filepath.Join(s.Dir, "CURRENT"), format.EncodeFrontier(current), 0600); err != nil {
+				if err := os.Rename(filepath.Join(s.Dir, "CURRENT", markerName(s.Current)), filepath.Join(s.Dir, "CURRENT", markerName(current))); err != nil {
 					t.Fatal(err)
 				}
 			case "absent root":

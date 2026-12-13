@@ -68,11 +68,15 @@ func TestRequiredImageFilesDistinguishAccessFailureFromCorruption(t *testing.T) 
 							if os.Geteuid() == 0 {
 								t.Skip("root can read mode-000 files")
 							}
+							st, err := os.Stat(path)
+							if err != nil {
+								t.Fatal(err)
+							}
 							if err := os.Chmod(path, 0); err != nil {
 								t.Fatal(err)
 							}
 							checkErr := tc.check()
-							if err := os.Chmod(path, 0600); err != nil {
+							if err := os.Chmod(path, st.Mode().Perm()); err != nil {
 								t.Fatal(err)
 							}
 							var pathErr *os.PathError

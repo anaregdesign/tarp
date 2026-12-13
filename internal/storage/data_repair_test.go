@@ -179,12 +179,15 @@ func TestRepairDataFromParityRequiresTrustedSelectionAndSafePaths(t *testing.T) 
 			want := ErrCorrupt
 			path := ""
 			switch object {
-			case "CURRENT", "MANIFEST":
-				name := object
-				if name == "MANIFEST" {
-					name = ManifestName(img.Current.UUID, img.Current.ManifestID)
+			case "CURRENT":
+				raw := format.EncodeFrontier(img.Current)
+				raw[len(raw)-1] ^= 1
+				root := filepath.Join(f.dir, "CURRENT")
+				if err := os.Rename(filepath.Join(root, markerName(img.Current)), filepath.Join(root, markerEncoding.EncodeToString(raw))); err != nil {
+					t.Fatal(err)
 				}
-				name = filepath.Join(f.dir, name)
+			case "MANIFEST":
+				name := filepath.Join(f.dir, ManifestName(img.Current.UUID, img.Current.ManifestID))
 				raw, err := os.ReadFile(name)
 				if err != nil {
 					t.Fatal(err)

@@ -41,9 +41,9 @@ func (t *repackTrace) writerWait(acquired bool) {
 func (t *repackTrace) record(point string) {
 	stage, _, _ := strings.Cut(point, ":")
 	switch stage {
-	case "data.sync", "current.sync", "current.dirsync",
+	case "data.sync", "current.dirsync",
 		"clean.output.sync", "clean.catalog.write", "clean.catalog.sync", "clean.catalog.dirsync",
-		"clean.current.write", "clean.current.sync", "clean.current.rename", "clean.current.dirsync",
+		"clean.current.open", "clean.current.rename", "clean.current.dirsync",
 		"clean.remap", "clean.retire.unlink", "clean.retire.dirsync":
 		t.event(point)
 	}

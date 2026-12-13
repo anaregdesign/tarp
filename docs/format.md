@@ -18,7 +18,7 @@ a bad checksum, or a selected object with the wrong signature is corruption.
 
 ```text
 LOCK
-CURRENT
+CURRENT/<205 uppercase Base32 characters>
 MANIFEST-<32 lowercase UUID hex>-<16 lowercase nonzero ID hex>
 DATA-<32 lowercase UUID hex>-<16 lowercase nonzero ID hex>
 PARITY-<32 lowercase UUID hex>-<16 lowercase DATA ID hex>
@@ -30,7 +30,10 @@ INDEX-<32 lowercase UUID hex>-<16 lowercase nonzero ID hex>
 DATA segment, MANIFEST and INDEX file IDs share one allocation space and do not wrap. Recognized names are inspected
 before assigning IDs on reopen. UUID-bound names allow safe recognition of an
 unselected partially written header; unknown objects are not garbage. `CURRENT`
-alone selects the authoritative catalog. `.tarp-work/` is a reserved directory
+alone selects the authoritative catalog. The initial marker directory is staged
+at `.tarp-init/`. A remaining stage is never promoted during recovery.
+The UUID-bound `.tarp-current-*.tmp` files are private DATA repair candidates.
+`.tarp-work/` is a reserved directory
 for process-private scratch. Backup excludes it, INDEX, PARITY, LOCK, unselected objects and
 temporary files, and adds one `BACKUP` metadata file.
 
@@ -110,6 +113,18 @@ file header. For DATA smaller than one block, the sidecar contains a full copy o
 the DATA bytes plus 200 bytes of metadata.
 
 ## Commit frontier: exactly 128 bytes
+
+A live database has one `CURRENT` directory containing exactly one empty regular
+file. Its name encodes the entire frontier using RFC 4648 Base32, uppercase
+`A-Z2-7`, without padding. The 205th character has a zero low bit. The decoder
+requires a byte-for-byte match after re-encoding, then checks the binary frontier.
+A missing or extra marker, a symlink at either level, a nonempty file or a
+noncanonical name is corruption. Recovery never chooses between candidates.
+A regular file at the live `CURRENT` path returns `ErrUnsupportedFormat`.
+
+A portable backup stores the same 128 bytes directly in a regular file named
+`CURRENT`. Its descriptor hashes those bytes. Restore validates that image
+and constructs the live directory in private staging before publication.
 
 | Offset | Bytes | Field |
 | ---: | ---: | --- |

@@ -424,6 +424,14 @@ func Restore(ctx context.Context, source, destination string, cfg Config, fs *IO
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	// Only convert the private copy after checking the complete portable image.
+	current := filepath.Join(stage, "CURRENT")
+	if err := os.Remove(current); err != nil {
+		return fault("restore.current", publication.NotApplied, false, err)
+	}
+	if err := createCurrent(fs, current, image.Current, "restore.current"); err != nil {
+		return fault("restore.current", publication.NotApplied, false, err)
+	}
 	if err := fs.NewFile(filepath.Join(stage, "LOCK"), nil, "restore.lock"); err != nil {
 		return fault("restore.lock", publication.NotApplied, false, err)
 	}
@@ -503,7 +511,7 @@ func restoreVerifier(scratch string, windowBytes int64) imageVerifier {
 		if spilled {
 			return withScratch(ctx, dir)
 		}
-		return validateWindows(ctx, dir, windowBytes, withScratch)
+		return validateBackupWindows(ctx, dir, windowBytes, withScratch)
 	}
 }
 
@@ -524,7 +532,7 @@ func verifySorted(ctx context.Context, dir, scratch string, limit int64) (verifi
 			result = errors.Join(result, &IndexWorkError{Err: err})
 		}
 	}()
-	image, err := readImage(ctx, dir)
+	image, err := readImageWith(ctx, dir, readBackupCurrent)
 	if err != nil {
 		return nil, err
 	}
@@ -624,7 +632,7 @@ func validateBackupImage(ctx context.Context, dir string, verify imageVerifier) 
 	if verify != nil {
 		img, err = verify(ctx, dir)
 	} else {
-		img, err = validateReadOnly(ctx, dir, verifyWindowBytes)
+		img, err = validateBackupWindows(ctx, dir, verifyWindowBytes, nil)
 	}
 	if errors.Is(err, format.ErrUnsupported) {
 		return nil, fmt.Errorf("%w: backup selected an incompatible CURRENT", ErrCorrupt)
