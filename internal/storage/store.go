@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 
 	"github.com/anaregdesign/tarp/internal/commitstats"
@@ -121,6 +122,7 @@ type Location struct {
 }
 
 type Store struct {
+	markerMu    sync.Mutex  // Excludes marker renames from concurrent online repair root checks.
 	checkDamage atomic.Bool // Set by a read repair that discovers unavailable DATA.
 	// DamageChanged wakes maintenance when known repair eligibility changes.
 	// The owner sets it once before starting any workers or serving requests.
@@ -231,7 +233,7 @@ func lockStore(ctx context.Context, dir string, cfg Config, existingOnly bool, f
 	// A backup can have missing or damaged files. Reject its marker before
 	// creating LOCK, preserving the format error for a foreign CURRENT.
 	if _, err := os.Lstat(filepath.Join(absolute, "BACKUP")); err == nil {
-		b, err := readCurrent(filepath.Join(absolute, "CURRENT"))
+		b, err := readBackupCurrent(filepath.Join(absolute, "CURRENT"))
 		if err != nil && !errors.Is(err, os.ErrNotExist) && !errors.Is(err, ErrCorrupt) {
 			return nil, err
 		}
@@ -239,6 +241,17 @@ func lockStore(ctx context.Context, dir string, cfg Config, existingOnly bool, f
 			return nil, fmt.Errorf("CURRENT: %w", format.ErrUnsupported)
 		}
 		return nil, ErrBackupDirectory
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	// Reject the regular-file layout before creating or syncing anything.
+	if st, err := os.Lstat(filepath.Join(absolute, "CURRENT")); err == nil {
+		if st.Mode().IsRegular() {
+			return nil, fmt.Errorf("CURRENT: %w", format.ErrUnsupported)
+		}
+		if !st.IsDir() {
+			return nil, fmt.Errorf("%w: CURRENT is not a directory", ErrCorrupt)
+		}
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
@@ -410,6 +423,11 @@ func (s *Store) recover(ctx context.Context, image *Image, listing directoryList
 		return err
 	}
 	if err := s.Config.CheckLimits(image.LiveRecordSizes); err != nil {
+		return err
+	}
+	// A previously interrupted marker rename may still be visible only in
+	// the page cache. Stabilize that choice before discarding any old files.
+	if err := s.IO.SyncDir(filepath.Join(s.Dir, "CURRENT"), "recover.current.dirsync"); err != nil {
 		return err
 	}
 	if listing.hasWorkspace {
@@ -891,10 +909,13 @@ func (s *Store) inspectNames(ctx context.Context, entries []os.DirEntry, listing
 			}
 			continue
 		}
+		if name == "CURRENT" && e.IsDir() {
+			continue
+		}
 		if !e.Type().IsRegular() {
 			return fmt.Errorf("%w: non-regular engine object %s", ErrCorrupt, name)
 		}
-		if name == "LOCK" || name == "CURRENT" {
+		if name == "LOCK" {
 			continue
 		}
 		kind, rest, _ := strings.Cut(name, "-")

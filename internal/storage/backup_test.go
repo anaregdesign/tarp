@@ -125,6 +125,17 @@ func TestRestoreVerifierCarriesOnlySourceSpillDecisionToStage(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	portable := func(store *Store) {
+		t.Helper()
+		path := filepath.Join(store.Dir, "CURRENT")
+		if err := os.RemoveAll(path); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, format.EncodeFrontier(store.Current), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	portable(store)
 	var workErr *IndexWorkError
 	if _, err := verifySorted(t.Context(), source, filepath.Join(source, "CURRENT"), verifyWindowBytes); !errors.As(err, &workErr) {
 		t.Fatalf("small image accepted unusable scratch: %v", err)
@@ -140,6 +151,7 @@ func TestRestoreVerifierCarriesOnlySourceSpillDecisionToStage(t *testing.T) {
 	if _, err := staged.Append(format.Delete, []byte("absent"), nil, healthy); err != nil {
 		t.Fatal(err)
 	}
+	portable(staged)
 	for _, tc := range []struct {
 		name  string
 		limit int64

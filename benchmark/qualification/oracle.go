@@ -315,7 +315,7 @@ func (o *Oracle) PowerCutSequenceRange(mode string) (uint64, uint64) {
 			"segment.write:before", "segment.write:after",
 			"segment.sync:before", "segment.sync:after", "catalog.write:before", "catalog.write:after",
 			"catalog.sync:before", "catalog.sync:after", "catalog.dirsync:before", "catalog.dirsync:after",
-			"current.write:before", "current.write:after", "current.sync:before", "current.sync:after",
+			"current.open:before", "current.open:after",
 			"current.rename:before":
 			return low, low
 		case "current.dirsync:after":

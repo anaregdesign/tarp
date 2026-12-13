@@ -79,11 +79,15 @@ func (w *keyWindow) apply(kind uint32, pruned uint64, r format.RecordHeader, key
 }
 
 func validateReadOnly(ctx context.Context, dir string, limit int64) (*Image, error) {
-	return validateWindows(ctx, dir, limit, nil)
+	image, err := readImage(ctx, dir)
+	if err != nil {
+		return nil, err
+	}
+	return image.validateWindows(ctx, dir, limit, nil, nil)
 }
 
-func validateWindows(ctx context.Context, dir string, limit int64, spill imageVerifier) (*Image, error) {
-	image, err := readImage(ctx, dir)
+func validateBackupWindows(ctx context.Context, dir string, limit int64, spill imageVerifier) (*Image, error) {
+	image, err := readImageWith(ctx, dir, readBackupCurrent)
 	if err != nil {
 		return nil, err
 	}

@@ -268,7 +268,7 @@ func TestAppendBatchRecoversOnlyCompleteFrontiers(t *testing.T) {
 			committed bool
 		}{
 			{"partial-data", publication.NotApplied, false},
-			{"current.sync:after", publication.NotApplied, false},
+			{"current.open:after", publication.NotApplied, false},
 			{"current.rename:before", publication.Unknown, false},
 			{"current.rename:after", publication.Unknown, true},
 			{"current.dirsync:after", publication.Unknown, true},

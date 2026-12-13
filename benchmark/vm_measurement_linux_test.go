@@ -342,7 +342,7 @@ func vmPrimaryMeasurements(t *testing.T, size int, write vmMeasureWriter) {
 		"seed": 42, "dataset": "one prepared 4096-key set, five explicitly warmed windows; maintenance adds one writer key",
 		"interference_fixture": "fresh private closed-fixture copy for every mode/window; same 4096 seeded keys plus 1024 updates, 256 deletes/reinserts; full contents witnessed before workers; fixtures removed after each mode",
 		"instrumentation":      "plain build; time.Now per sampled operation; 5 ms sampled peaks for all interference modes",
-		"sync_policy":          "data Sync + temporary CURRENT Sync + directory Sync; rotation/checkpoint retain all extra barriers",
+		"sync_policy":          "DATA Sync + atomic marker rename + CURRENT directory Sync; rotation/checkpoint retain all extra barriers",
 		"cold_scope":           "guest page cache dropped only in this guarded VM; host caches/physical media remain unpurged",
 	})
 	hot := keys[:8]

@@ -6,13 +6,13 @@ tests, and measurement tools use the Go standard library only.
 ## Quick start
 
 Use Go 1.26.0 or later on Linux or macOS (amd64 or arm64). This quick start
-uses [v0.19.0](https://github.com/anaregdesign/tarp/tree/v0.19.0).
+uses [v0.24.0](https://github.com/anaregdesign/tarp/tree/v0.24.0).
 
 ```sh
 mkdir tarp-example
 cd tarp-example
 go mod init example.com/tarp-example
-go get github.com/anaregdesign/tarp@v0.19.0
+go get github.com/anaregdesign/tarp@v0.24.0
 ```
 
 Save this as `main.go` to write a key to the local `store` directory and read it back.
@@ -83,6 +83,12 @@ controlled by `Close`. For typed access, use `Bind` on that DB.
 outer signature in CURRENT or BACKUP returns `ErrUnsupportedFormat`. Opening
 such a database preserves its files. Restoring such a backup leaves the
 destination unpublished.
+
+**Live layout change.** `CURRENT` is a directory containing one marker. A
+regular live `CURRENT` file returns `ErrUnsupportedFormat`. To move an existing
+database, quiesce writes and make a verified portable backup with its source
+release. Keep the original directory for rollback and restore the backup into
+a new directory. See [upgrade and rollback](docs/durability.md#upgrade-and-rollback).
 
 The historical Linux/ext4 power-cut results and performance measurements cover
 the earlier storage implementation. Evidence for the current format and cleaner
@@ -496,8 +502,8 @@ reopen a database and `Restore` to restore a backup offline.
 - If `Get`, `BatchGet`, `Scan`, `ScanPrefix` or `ScanRange` encounters a DATA read error, the error
   identifies the segment filename and the record's starting byte offset.
   Use `errors.Is` or `errors.As` to inspect the underlying cause.
-- Successful writes include data, commit-frontier, and directory syncs before
-  memory publication. Use `errors.As` to inspect the operation, phase and
+- An ordinary nonrotating write or batch syncs DATA, renames the CURRENT
+  marker and syncs its directory before publishing in memory. Use `errors.As` to inspect the operation, phase and
   outcome in `*OpError`. After an uncertain database write, close and reopen
   the DB and inspect its contents before deciding whether to retry.
   `ErrUnhealthy` also requires close/reopen.

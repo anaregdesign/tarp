@@ -160,11 +160,11 @@ func measureForeground(t *testing.T, fixture string, opts engine.Options, keys [
 			window.PaceSleeps++
 		case "backup.read:after":
 			window.BackupReads++
-		case "data.sync:before", "segment.sync:before", "catalog.sync:before", "catalog.dirsync:before", "current.sync:before", "current.dirsync:before":
+		case "data.sync:before", "segment.sync:before", "catalog.sync:before", "catalog.dirsync:before", "current.dirsync:before":
 			if ownGate {
 				syncStart = time.Now()
 			}
-		case "data.sync:after", "segment.sync:after", "catalog.sync:after", "catalog.dirsync:after", "current.sync:after", "current.dirsync:after":
+		case "data.sync:after", "segment.sync:after", "catalog.sync:after", "catalog.dirsync:after", "current.dirsync:after":
 			if ownGate {
 				put.SyncNS += time.Since(syncStart).Nanoseconds()
 				put.Syncs++

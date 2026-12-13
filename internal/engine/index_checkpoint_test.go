@@ -22,7 +22,7 @@ func TestCheckpointIndexFailureOutcomeAndReopen(t *testing.T) {
 		{"index.dirsync:after", NotApplied},
 		{"index.catalog.write:after", NotApplied},
 		{"index.catalog.sync:after", NotApplied},
-		{"index.current.write:before", NotApplied},
+		{"index.current.open:before", NotApplied},
 		{"index.current.rename:before", Unknown},
 		{"index.current.rename:after", Unknown},
 		{"index.current.dirsync:after", Unknown},

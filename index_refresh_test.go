@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/anaregdesign/tarp"
+	"github.com/anaregdesign/tarp/internal/testfixture"
 )
 
 func refreshTestOptions() tarp.Options {
@@ -162,12 +163,11 @@ func TestRefreshIndexLayerChild(t *testing.T) {
 		t.Fatal("incremental refresh rewrote the base checkpoint")
 	}
 
-	currentName := filepath.Join(dir, "CURRENT")
-	before := refreshTestRead(t, currentName)
+	before := testfixture.FrontierBytes(t, dir)
 	if err := db.RefreshIndex(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if !bytes.Equal(before, refreshTestRead(t, currentName)) {
+	if !bytes.Equal(before, testfixture.FrontierBytes(t, dir)) {
 		t.Fatal("refresh of the current checkpoint republished CURRENT")
 	}
 	put("tail", "after refresh")

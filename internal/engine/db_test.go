@@ -24,6 +24,7 @@ import (
 
 	"github.com/anaregdesign/tarp/internal/format"
 	"github.com/anaregdesign/tarp/internal/storage"
+	"github.com/anaregdesign/tarp/internal/testfixture"
 )
 
 func testOptions() Options {
@@ -82,6 +83,19 @@ func directoryBytes(t *testing.T, dir string) map[string]string {
 		if e.Name() == "LOCK" {
 			continue
 		}
+		if e.IsDir() && e.Name() == "CURRENT" {
+			markers, err := os.ReadDir(filepath.Join(dir, e.Name()))
+			if err != nil || len(markers) != 1 {
+				t.Fatalf("CURRENT contents: %v, %v", markers, err)
+			}
+			marker := filepath.Join(e.Name(), markers[0].Name())
+			data, err := os.ReadFile(filepath.Join(dir, marker))
+			if err != nil {
+				t.Fatal(err)
+			}
+			result[marker] = string(data)
+			continue
+		}
 		if e.IsDir() && e.Name() == ".tarp-work" {
 			// Maintenance creates this directory lazily. A completed or
 			// discarded operation must leave no named private files in it.
@@ -98,6 +112,17 @@ func directoryBytes(t *testing.T, dir string) map[string]string {
 		result[e.Name()] = string(b)
 	}
 	return result
+}
+
+func writeLiveFixture(t *testing.T, dir string, files map[string]string) {
+	t.Helper()
+	writeFixtureFile(t, filepath.Join(dir, "LOCK"), nil)
+	if err := os.Mkdir(filepath.Join(dir, "CURRENT"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	for name, b := range files {
+		writeFixtureFile(t, filepath.Join(dir, name), []byte(b))
+	}
 }
 
 func TestPersistenceOwnershipAndRotation(t *testing.T) {
@@ -301,8 +326,7 @@ func TestCommitFaultOutcomesAndFailStop(t *testing.T) {
 	}{
 		{"data.write:before", NotApplied, false}, {"data.write:after", NotApplied, false},
 		{"data.sync:before", NotApplied, false}, {"data.sync:after", NotApplied, false},
-		{"current.write:before", NotApplied, false}, {"current.write:after", NotApplied, false},
-		{"current.sync:before", NotApplied, false}, {"current.sync:after", NotApplied, false},
+		{"current.open:before", NotApplied, false}, {"current.open:after", NotApplied, false},
 		{"current.rename:before", Unknown, false}, {"current.rename:after", Unknown, true},
 		{"current.dirsync:before", Unknown, true}, {"current.dirsync:after", Unknown, true},
 	} {
@@ -510,18 +534,13 @@ func TestUnsupportedAndMissingFrontier(t *testing.T) {
 		t.Fatal(err)
 	}
 	current := filepath.Join(db.store.Dir, "CURRENT")
-	b, err := os.ReadFile(current)
-	if err != nil {
-		t.Fatal(err)
-	}
+	b := testfixture.FrontierBytes(t, db.store.Dir)
 	copy(b, "FOREIGN!")
-	if err := os.WriteFile(current, b, 0600); err != nil {
-		t.Fatal(err)
-	}
+	testfixture.ReplaceFrontier(t, db.store.Dir, b)
 	if _, err := Open(db.store.Dir, testOptions()); !errors.Is(err, ErrUnsupportedFormat) {
 		t.Fatalf("unsupported: %v", err)
 	}
-	if err := os.Remove(current); err != nil {
+	if err := os.RemoveAll(current); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := Open(db.store.Dir, testOptions()); !errors.Is(err, ErrCorrupt) {
@@ -678,10 +697,7 @@ func TestOpenValidatesSelectedFilesBeforeCleanup(t *testing.T) {
 				files["unexpected"] = "preserve"
 			}
 			dir := t.TempDir()
-			writeFixtureFile(t, filepath.Join(dir, "LOCK"), nil)
-			for name, b := range files {
-				writeFixtureFile(t, filepath.Join(dir, name), []byte(b))
-			}
+			writeLiveFixture(t, dir, files)
 			rejected, err := OpenWithHooks(dir, opts, nil, engineHooks)
 			if rejected != nil {
 				rejected.Close()
@@ -762,7 +778,7 @@ func TestWriteAndSyncErrorFamilies(t *testing.T) {
 }
 
 func TestInitializationFailureNeverInventsAHistory(t *testing.T) {
-	for _, point := range []string{"init.parent.sync:after", "lock.sync:after", "segment.write:before", "segment.sync:after", "catalog.write:after", "catalog.sync:after", "catalog.dirsync:after", "current.write:after", "current.sync:after", "current.rename:after", "current.dirsync:after"} {
+	for _, point := range []string{"init.parent.sync:after", "lock.sync:after", "segment.write:before", "segment.sync:after", "catalog.write:after", "catalog.sync:after", "catalog.dirsync:after", "current.marker.sync:after", "current.stage.dirsync:after", "current.rename:after", "current.dirsync:after"} {
 		t.Run(point, func(t *testing.T) {
 			dir := filepath.Join(t.TempDir(), "db")
 			_, err := OpenWithIO(dir, testOptions(), &storage.IO{Hook: func(p string) error {
@@ -824,15 +840,13 @@ func TestGenerationExhaustionCannotWrapDuringRotation(t *testing.T) {
 			db.writer.Lock()
 			activeID := db.store.Current.ActiveID
 			db.store.Current.PublicationGeneration = math.MaxUint64 - 1
+			testfixture.ReplaceFrontier(t, db.store.Dir, format.EncodeFrontier(db.store.Current))
 			db.writer.Unlock()
 			err := db.Put([]byte("k"), []byte("new"))
 			if err != nil {
 				t.Fatalf("rotation=%t: %v", rotate, err)
 			}
-			current, readErr := os.ReadFile(filepath.Join(db.store.Dir, "CURRENT"))
-			if readErr != nil {
-				t.Fatal(readErr)
-			}
+			current := testfixture.FrontierBytes(t, db.store.Dir)
 			frontier, decodeErr := format.DecodeFrontier(current)
 			if decodeErr != nil || frontier.PublicationGeneration != math.MaxUint64 || (frontier.ActiveID != activeID) != rotate {
 				t.Fatalf("invalid last publication: %+v %v", frontier, decodeErr)
@@ -982,7 +996,7 @@ func TestOpenCancellationDuringCleanupSyncsUnlinksAndAllowsRetry(t *testing.T) {
 }
 
 func TestRecoveryBoundaryFailureReleasesOwnershipAndPreservesAcknowledgment(t *testing.T) {
-	for _, point := range []string{"recover.truncate:before", "recover.truncate:after", "recover.sync:before", "recover.sync:after"} {
+	for _, point := range []string{"recover.current.dirsync:before", "recover.current.dirsync:after", "recover.truncate:before", "recover.truncate:after", "recover.sync:before", "recover.sync:after"} {
 		for _, cause := range []error{syscall.EIO, syscall.ENOSPC, syscall.EDQUOT} {
 			t.Run(point+"/"+cause.Error(), func(t *testing.T) {
 				db := newTestDB(t, testOptions(), nil)
@@ -1016,7 +1030,7 @@ func TestRecoveryBoundaryFailureReleasesOwnershipAndPreservesAcknowledgment(t *t
 					t.Fatal(err)
 				}
 				expected := end
-				if point == "recover.truncate:before" {
+				if point == "recover.truncate:before" || strings.HasPrefix(point, "recover.current.dirsync:") {
 					expected += int64(len(tail))
 				}
 				if stat.Size() != expected {
@@ -1283,7 +1297,7 @@ func TestRotatingAppendFaultOutcomes(t *testing.T) {
 		{"segment.sync:after", NotApplied, false},
 		{"catalog.sync:after", NotApplied, false},
 		{"catalog.dirsync:after", NotApplied, false},
-		{"current.sync:after", NotApplied, false},
+		{"current.open:after", NotApplied, false},
 		{"current.rename:before", Unknown, false},
 		{"current.rename:after", Unknown, true},
 		{"current.dirsync:before", Unknown, true},

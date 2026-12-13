@@ -317,7 +317,7 @@ func CreateSorted(
 		ActiveCommittedEndOffset: format.SegmentHeaderBytes,
 		LastUserSequence:         seq,
 	}
-	if err := fs.NewFile(filepath.Join(stage, "CURRENT"), format.EncodeFrontier(frontier), "create.current"); err != nil {
+	if err := createCurrent(fs, filepath.Join(stage, "CURRENT"), frontier, "create.current"); err != nil {
 		return nil, fault("create.current", publication.NotApplied, false, err)
 	}
 	if err := fs.NewFile(filepath.Join(stage, "LOCK"), nil, "create.lock"); err != nil {

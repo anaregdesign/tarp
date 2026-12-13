@@ -19,6 +19,7 @@ import (
 	"github.com/anaregdesign/tarp/internal/engine"
 	"github.com/anaregdesign/tarp/internal/format"
 	"github.com/anaregdesign/tarp/internal/storage"
+	"github.com/anaregdesign/tarp/internal/testfixture"
 )
 
 type compactor interface {
@@ -949,11 +950,7 @@ func TestDefaultIndexCheckpointsOnCloseAndReusesExactCheckpoint(t *testing.T) {
 		t.Fatalf("index files %v, %v", files, err)
 	}
 	frontier := func() []byte {
-		b, err := os.ReadFile(filepath.Join(dir, "CURRENT"))
-		if err != nil {
-			t.Fatal(err)
-		}
-		return b
+		return testfixture.FrontierBytes(t, dir)
 	}
 	before := frontier()
 	opts := tarp.Options{OpenValidation: tarp.Indexed}
@@ -1041,10 +1038,7 @@ func TestIndexedOpenRepairsCoveredDataOnFirstValueRead(t *testing.T) {
 	if err := os.WriteFile(path, damaged, 0600); err != nil {
 		t.Fatal(err)
 	}
-	frontier, err := os.ReadFile(filepath.Join(dir, "CURRENT"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	frontier := testfixture.FrontierBytes(t, dir)
 	db = openPublicDB(t, dir, tarp.Options{IndexMode: tarp.IndexBTree, OpenValidation: tarp.Indexed})
 	if before, err := os.ReadFile(path); err != nil || !bytes.Equal(before, damaged) {
 		t.Fatalf("indexed open changed covered DATA: %v", err)
@@ -1055,8 +1049,8 @@ func TestIndexedOpenRepairsCoveredDataOnFirstValueRead(t *testing.T) {
 	if repaired, err := os.ReadFile(path); err != nil || !bytes.Equal(repaired, original) {
 		t.Fatalf("DATA differs after automatic repair: %v", err)
 	}
-	if now, err := os.ReadFile(filepath.Join(dir, "CURRENT")); err != nil || !bytes.Equal(now, frontier) {
-		t.Fatalf("physical repair changed the commit frontier: %v", err)
+	if now := testfixture.FrontierBytes(t, dir); !bytes.Equal(now, frontier) {
+		t.Fatal("physical repair changed the commit frontier")
 	}
 	if stats := db.Stats(); stats.WriteCommits != 0 || stats.WrittenRecords != 0 {
 		t.Fatalf("repair counted as a user write: %+v", stats)

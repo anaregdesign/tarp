@@ -139,6 +139,10 @@ func conditionIndexFiles(t *testing.T, dir, cache string) {
 		t.Fatal(err)
 	}
 	for _, e := range entries {
+		if e.Name() == "CURRENT" && e.IsDir() {
+			conditionIndexFiles(t, filepath.Join(dir, e.Name()), cache)
+			continue
+		}
 		if !e.Type().IsRegular() {
 			t.Fatalf("unexpected fixture object %s", e.Name())
 		}
@@ -154,6 +158,25 @@ func conditionIndexFiles(t *testing.T, dir, cache string) {
 		if err := errors.Join(err, fd.Close()); err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+func TestConditionIndexFilesPreservesClosedFixture(t *testing.T) {
+	seed := newTestDB(t, checkpointMeasureOptions, nil)
+	mustPut(t, seed, "key", "value")
+	if err := seed.Close(); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(t.TempDir(), "clone")
+	measurementCloneClosed(t, engine.Observe(seed).Dir(), dir)
+	conditionIndexFiles(t, dir, "warm")
+	db, err := checkpointOpen(dir, checkpointMeasureOptions, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := db.Get([]byte("key"))
+	if err := errors.Join(err, db.Close()); err != nil || string(got) != "value" {
+		t.Fatalf("conditioned clone: got %q, err %v", got, err)
 	}
 }
 

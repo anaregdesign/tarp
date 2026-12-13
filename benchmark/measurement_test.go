@@ -721,7 +721,7 @@ func TestMeasurementProfiles(t *testing.T) {
 		"storage_format": "unversioned", "notes": os.Getenv("TARP_MEASURE_ENVIRONMENT"), "repetitions": 5, "keys": 128, "key_bytes": 16,
 		"read_samples": 2048, "durable_write_samples": 32, "seed": 42,
 		"sampling":    "time.Now per operation; bounded Algorithm R reservoirs for overlapping workers; 5 ms sampled memory/disk peaks",
-		"sync_policy": "data Sync + temporary CURRENT Sync + directory Sync; rotation adds catalog and segment barriers",
+		"sync_policy": "DATA Sync + atomic marker rename + CURRENT directory Sync; rotation adds catalog and segment barriers",
 	})
 	previous := runtime.SetMutexProfileFraction(1)
 	defer runtime.SetMutexProfileFraction(previous)

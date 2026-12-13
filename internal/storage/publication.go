@@ -3,7 +3,6 @@ package storage
 import (
 	"crypto/sha256"
 	"errors"
-	"fmt"
 	"math"
 	"os"
 	"path/filepath"
@@ -204,45 +203,4 @@ func (s *Store) publishCatalogObject(catalog format.Catalog, entries CatalogEntr
 
 func (s *Store) publish(candidate format.Frontier) error {
 	return s.publishFor(candidate, "")
-}
-
-func (s *Store) publishFor(candidate format.Frontier, actor string) (result error) {
-	pattern := fmt.Sprintf(".tarp-current-%x-*.tmp", s.Current.UUID)
-	f, err := os.CreateTemp(s.Dir, pattern)
-	if err != nil {
-		return fault("current.create", publication.NotApplied, true, err)
-	}
-	name := f.Name()
-	closed := false
-	renamed := false
-	defer func() {
-		if !closed {
-			result = errors.Join(result, f.Close())
-		}
-		if !renamed {
-			if err := os.Remove(name); err != nil && !errors.Is(err, os.ErrNotExist) {
-				result = errors.Join(result, err)
-			}
-		}
-	}()
-	if err := s.IO.Write(f, format.EncodeFrontier(candidate), 0, actor+"current.write"); err != nil {
-		return fault("current.write", publication.NotApplied, true, err)
-	}
-	if err := s.IO.Sync(f, actor+"current.sync"); err != nil {
-		return fault("current.sync", publication.NotApplied, true, err)
-	}
-	if err := f.Close(); err != nil {
-		closed = true
-		return fault("current.close", publication.NotApplied, true, err)
-	}
-	closed = true
-	if err := s.IO.Do(actor+"current.rename", func() error { return os.Rename(name, filepath.Join(s.Dir, "CURRENT")) }); err != nil {
-		return fault("current.rename", publication.Unknown, true, err)
-	}
-	renamed = true
-	if err := s.IO.SyncDir(s.Dir, actor+"current.dirsync"); err != nil {
-		return fault("current.dirsync", publication.Unknown, true, err)
-	}
-	s.Current = candidate
-	return nil
 }
