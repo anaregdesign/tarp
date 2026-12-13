@@ -45,7 +45,7 @@ func mustPut(t *testing.T, db *engine.DB, key, value string) {
 	}
 }
 
-// Only closed, private, flat test fixtures may use this preparation copy.
+// Only closed, private test fixtures may use this preparation copy.
 // It is not an online backup mechanism.
 func measurementCloneClosed(t testing.TB, source, target string) {
 	t.Helper()
@@ -57,9 +57,14 @@ func measurementCloneClosed(t testing.TB, source, target string) {
 		t.Fatal(err)
 	}
 	for _, entry := range entries {
+		if entry.Name() == "CURRENT" && entry.IsDir() {
+			// Copy and sync the marker directory before syncing its parent.
+			measurementCloneClosed(t, filepath.Join(source, entry.Name()), filepath.Join(target, entry.Name()))
+			continue
+		}
 		info, err := entry.Info()
 		if err != nil || !info.Mode().IsRegular() {
-			t.Fatalf("fixture is not a flat regular-file directory: %s %v", entry.Name(), err)
+			t.Fatalf("unexpected fixture object %s: %v", entry.Name(), err)
 		}
 		src, err := os.Open(filepath.Join(source, entry.Name()))
 		if err != nil {

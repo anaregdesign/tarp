@@ -488,8 +488,10 @@ func TestCleanCatalogPreparationPreservesForegroundOutcome(t *testing.T) {
 				if !errors.Is(err, want) || published.Load() {
 					t.Fatalf("unexpected cleaner publication: %v", err)
 				}
+				// The foreground append renames the singleton marker in both
+				// cases. Reopening below checks its exact logical outcome.
 				for name := range directoryBytes(t, dir) {
-					if _, existed := before[name]; !existed {
+					if _, existed := before[name]; !existed && filepath.Dir(name) != "CURRENT" {
 						t.Fatalf("unpublished staging file retained: %s", name)
 					}
 				}
