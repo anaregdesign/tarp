@@ -309,7 +309,7 @@ func (o *Oracle) PowerCutSequenceRange(mode string) (uint64, uint64) {
 		phase = strings.TrimPrefix(phase, "staged.")
 	}
 	switch mode {
-	case "put", "delete", "insert", "reinsert", "rotate", "batch-put", "batch-delete", "batch-rotate", "staged-apply", "pager-exhaustion":
+	case "put", "delete", "insert", "reinsert", "rotate", "batch-put", "batch-delete", "batch-rotate", "group-put", "group-delete", "group-rotate", "staged-apply", "pager-exhaustion":
 		switch phase {
 		case "data.write:before", "data.write:after", "data.sync:before", "data.sync:after",
 			"segment.write:before", "segment.write:after",

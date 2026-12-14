@@ -25,8 +25,8 @@ const (
 type OpenValidation uint8
 
 const (
-	Full OpenValidation = iota
-	Indexed
+	Indexed OpenValidation = iota
+	Full
 )
 
 // Options uses zero for each default, never to disable syncing.
@@ -82,7 +82,7 @@ func (o Options) normalized() (Options, error) {
 			return o, ErrClosed
 		}
 	}
-	if o.OpenValidation > Indexed {
+	if o.OpenValidation > Full {
 		return o, fmt.Errorf("%w: unknown open validation %d", ErrInvalidOptions, o.OpenValidation)
 	}
 	switch o.IndexMode {

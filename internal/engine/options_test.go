@@ -19,7 +19,7 @@ func TestIndexModeNormalization(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got, err := tc.opts.normalized()
-			if err != nil || got.IndexMode != tc.mode || got.BTreeMemoryBudgetBytes != tc.budget || got.OpenValidation != Full {
+			if err != nil || got.IndexMode != tc.mode || got.BTreeMemoryBudgetBytes != tc.budget || got.OpenValidation != Indexed {
 				t.Fatalf("normalized options: %+v, %v", got, err)
 			}
 		})

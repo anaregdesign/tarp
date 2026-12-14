@@ -67,7 +67,7 @@ func TestOwnerStatsIncludeViewOperationsAndRetainFinalSnapshot(t *testing.T) {
 	want := tarp.Stats{
 		LiveKeys: 1, LiveRecordBytes: 50, SelectedSegments: 1, SelectedDataBytes: 263,
 		ObsoletePutBytes: 100, TombstoneBytes: 49, MissingKeyLookups: 1,
-		BatchGetDuplicateInputs: 1, WriteCommits: 2, WrittenRecords: 4,
+		BatchGetDuplicateInputs: 1, WriteCommits: 2, WriteGroups: 2, WrittenRecords: 4,
 		ValueCache: tarp.ValueCacheStats{UsedBytes: 130, LimitBytes: 130, Hits: 1, Misses: 1, Evictions: 2},
 	}
 	if s := raw.Stats(); s != want {
@@ -105,7 +105,7 @@ func TestOwnerStatsIncludeViewOperationsAndRetainFinalSnapshot(t *testing.T) {
 	defer next.Close()
 	want = afterClose
 	want.ValueCache = tarp.ValueCacheStats{LimitBytes: 130}
-	want.BatchGetDuplicateInputs = 0
+	want.BatchGetDuplicateInputs, want.WriteGroups = 0, 0
 	want.MissingKeyLookups, want.WriteCommits, want.WrittenRecords = 0, 0, 0
 	if s := next.Stats(); s != want {
 		t.Fatalf("reopened: %+v, want %+v", s, want)

@@ -418,7 +418,9 @@ func TestPartialWriteAndCommittedCorruption(t *testing.T) {
 	if err := errors.Join(func() error { _, e := f.WriteAt([]byte{0xff}, end-1); return e }(), f.Close()); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Open(db.store.Dir, testOptions()); !errors.Is(err, ErrCorrupt) {
+	opts := testOptions()
+	opts.OpenValidation = Full
+	if _, err := Open(db.store.Dir, opts); !errors.Is(err, ErrCorrupt) {
 		t.Fatalf("silently skipped corrupt final committed record: %v", err)
 	}
 }
@@ -659,7 +661,7 @@ func TestCloseRetainsBothReadAndCloseFailures(t *testing.T) {
 }
 
 func TestOpenValidatesSelectedFilesBeforeCleanup(t *testing.T) {
-	opts := Options{MaxRecordBytes: 64, TargetSegmentBytes: 128}
+	opts := Options{OpenValidation: Full, MaxRecordBytes: 64, TargetSegmentBytes: 128}
 	engineHooks := &Hooks{CleanerStart: make(chan struct{})}
 	db := newTestDBWithHooks(t, opts, nil, engineHooks)
 	mustPut(t, db, "sealed", "first")

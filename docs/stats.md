@@ -44,6 +44,7 @@ and write reserve.
 | `BatchGetDuplicateInputs` | `tarp_batch_get_duplicate_inputs_total` | Input positions beyond the first for each encoded key in a captured BatchGet |
 | `ValueCache.Evictions` | `tarp_cache_evictions_total` | LRU entries evicted to meet the byte limit |
 | `WriteCommits` | `tarp_write_commits_total` | Nonempty foreground write calls published to the selected key index |
+| `WriteGroups` | `tarp_write_groups_total` | Foreground publications, including standalone calls and staged writes |
 | `WrittenRecords` | `tarp_written_records_total` | Put and Delete records published by those calls |
 
 Get counts its first lookup once, including when a concurrent update requires
@@ -65,6 +66,12 @@ An empty or invalid batch, a failure before snapshot capture, `Scan`, `ScanPrefi
 A subsequent DATA read or typed value decode error retains the captured counts. The duplicate
 counter also covers cached and absent keys, both of which require no DATA read.
 
+Two nonempty calls sharing a publication contribute two to WriteCommits
+and one to WriteGroups. For a window with publications, divide the change
+in WriteCommits by the change in WriteGroups to measure calls per group.
+A group can include many records. Rotations and staged writes use different
+numbers of syncs.
+
 BatchPut counts one commit and every input record, including repeated keys.
 BatchDelete counts one commit and one record per distinct deleted key.
 Empty and rejected writes contribute zero. After a publication error the
@@ -85,7 +92,7 @@ the writer gate.
 
 | Phase | Measured work |
 | --- | --- |
-| `writer_wait` | Wait to acquire the foreground writer gate. |
+| `writer_wait` | Queue and writer gate wait. For joined callers this includes waiting for the group result. |
 | `prepare` | Engine input validation and staging outside the measured append and publication work. Typed codec work before engine admission is outside this phase. |
 | `data_append` | Encoding and appending DATA to the active segment. On the `staged` path, this includes reading the input spool and staging index changes while building private DATA. |
 | `data_sync` | Sync of the appended DATA. For a staged commit, the observation sums sync times across all its private DATA files. |
@@ -93,7 +100,10 @@ the writer gate.
 | `rotation` | Creating and making the new active DATA segment durable and publishing its catalog and CURRENT. An ordinary write on the `rotation` path records one aggregate phase in place of the three separate append, sync and publication observations. |
 | `memory_publication` | Preparing cache entries and making the durable changes visible through the in-memory index and counters. |
 
-`Path` is `append`, `rotation`, `staged`, or `none` for an ordinary call that
+Physical phases are charged once to the first participating call. Other
+callers sharing its result use the `joined` path, including wait time through
+the shared publication. `Path` also includes `append`, `rotation`, `staged`,
+and `none` for an ordinary call that
 ends before choosing an append path. `Outcome` is `committed`, `not_applied`,
 `unknown`, or `noop`. A known durable commit can have a committed outcome even
 if a later step returns an error. The `noop` outcome identifies a successful

@@ -25,7 +25,11 @@ func TestCheckpointRetiresAllKnownFilesWithOneDirectorySync(t *testing.T) {
 		}
 		s.retireManifest(id)
 	}
-	removed, pinned, err := s.RetireAfterCheckpoint()
+	pauses := 0
+	removed, pinned, err := s.RetireAfterCheckpoint(func() error { pauses++; return nil })
+	if pauses != 2 {
+		t.Fatalf("yielded %d times while retiring 40 objects", pauses)
+	}
 	if err != nil || removed != 40 || pinned != 0 || syncs != 1 || s.OrderedCleanupPending() {
 		t.Fatalf("retirement removed %d bytes, pinned %d, syncs %d, pending %t: %v", removed, pinned, syncs, s.OrderedCleanupPending(), err)
 	}
@@ -76,7 +80,7 @@ func TestAutomaticRetirementVisitsBoundedDataAndPreservesPins(t *testing.T) {
 	// left a partly visited sweep with earlier pin observations.
 	s.RetireCleaned()
 	retain = false
-	removed, pinned, err = s.RetireAfterCheckpoint()
+	removed, pinned, err = s.RetireAfterCheckpoint(nil)
 	if err != nil || removed != count-1 || pinned != 0 || s.OrderedCleanupPending() || s.RetirementSweepPending() {
 		t.Fatalf("complete cleanup removed %d, pinned %d: %v", removed, pinned, err)
 	}

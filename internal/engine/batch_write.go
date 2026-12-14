@@ -196,6 +196,17 @@ func (db *DB) BatchDelete(keys [][]byte) (result error) {
 }
 
 func (b PreparedBatch) apply(attempt *commitstats.Attempt) error {
+	if len(b.records) == 0 {
+		return nil
+	}
+	op := "batch-put"
+	if b.kind == format.Delete {
+		op = "batch-delete"
+	}
+	return b.db.submit(&commitRequest{op: op, batch: b, attempt: attempt})
+}
+
+func (b PreparedBatch) applySingle(attempt *commitstats.Attempt) error {
 	db, kind, records := b.db, b.kind, b.records
 	if len(records) == 0 {
 		return nil

@@ -65,7 +65,7 @@ func TestCatalogRotationEditsSurviveReopenAndRebase(t *testing.T) {
 	if len(s.catalogChain) != 1 || s.Current.LastUserSequence != tip.LastUserSequence || s.Current.ManifestID == tip.ManifestID {
 		t.Fatal("rebase failed to select a standalone base at the same user sequence")
 	}
-	if _, _, err := s.Cleanup(); err != nil {
+	if _, _, err := s.Cleanup(nil); err != nil {
 		t.Fatal(err)
 	}
 	for _, id := range before {

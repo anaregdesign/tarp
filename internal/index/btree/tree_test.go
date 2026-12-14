@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/anaregdesign/tarp/internal/index"
 )
@@ -242,4 +243,44 @@ func TestConcurrentSnapshotAndWrites(t *testing.T) {
 		tx.Commit()
 	}
 	readers.Wait()
+}
+
+func TestPinnedRootReleaseReclaimsInBackground(t *testing.T) {
+	tr := openTest(t)
+	write := func(seq uint64) {
+		x := tr.Begin()
+		if err := x.Put("hot", addr(seq)); err != nil {
+			t.Fatal(err)
+		}
+		x.Commit()
+	}
+	write(1)
+	first := tr.View()
+	same := tr.View()
+	first.Close()
+	var middle index.View
+	for seq := uint64(2); seq <= 4*retirementBudget; seq++ {
+		write(seq)
+		if seq == retirementBudget {
+			middle = tr.View()
+		}
+	}
+	if a, ok, err := same.Lookup("hot"); err != nil || !ok || a != addr(1) {
+		t.Fatalf("oldest view %v %v %v", a, ok, err)
+	}
+	middle.Close()
+	if m := tr.Metrics(); m.PinnedRootGenerations != 1 || m.RetiredPages < retirementBudget {
+		t.Fatalf("released active root %+v", m)
+	}
+	same.Close()
+	deadline := time.Now().Add(5 * time.Second)
+	for tr.Metrics().RetiredPages > 1 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if m := tr.Metrics(); m.PinnedRootGenerations != 0 || m.RetiredPages > 1 {
+		t.Fatalf("no foreground writer, retired pages %+v", m)
+	}
+	if a, ok, err := tr.Lookup("hot"); err != nil || !ok || a != addr(4*retirementBudget) {
+		t.Fatalf("current view %v %v %v", a, ok, err)
+	}
 }

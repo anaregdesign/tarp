@@ -28,9 +28,9 @@ const (
 type OpenValidation = engine.OpenValidation
 
 const (
-	// Full verifies all committed DATA during Open. This is the default.
+	// Full verifies all committed DATA during Open.
 	Full = engine.Full
-	// Indexed validates an available index checkpoint and replays the DATA log
+	// Indexed is the default. It validates an available index checkpoint and replays the DATA log
 	// suffix it does not cover. It checks covered DATA records on read.
 	Indexed = engine.Indexed
 )
@@ -40,7 +40,7 @@ type Options struct {
 	// IndexMode selects a paged B+tree (the default) or an in-memory hash
 	// index for this handle.
 	IndexMode IndexMode
-	// OpenValidation selects Full (the default) or Indexed recovery.
+	// OpenValidation selects Indexed (the default) or Full recovery.
 	OpenValidation OpenValidation
 	// BTreeMemoryBudgetBytes sets the working-memory budget for IndexBTree,
 	// shared by the foreground index and its maintenance workspaces.

@@ -121,7 +121,7 @@ func runExtendedPowerCase(t *testing.T, cfg qualification.PowerCase, dir, output
 		fmt.Printf("TARP_ACK_DELETE %x\n", key)
 	}
 	switch cfg.Mode {
-	case "batch-put", "batch-delete", "batch-rotate":
+	case "batch-put", "batch-delete", "batch-rotate", "group-put", "group-delete", "group-rotate":
 		put("keep", "preserved")
 		put("hot", "old")
 		put("gone", "old")
@@ -132,13 +132,16 @@ func runExtendedPowerCase(t *testing.T, cfg qualification.PowerCase, dir, output
 			{Key: []byte("new"), Value: []byte("inserted")},
 			{Key: []byte("hot"), Value: []byte("final")},
 		}
-		if cfg.Mode == "batch-delete" {
+		if strings.HasSuffix(cfg.Mode, "-delete") {
 			mutations = []qualification.OracleMutation{
 				{Key: []byte("hot"), Delete: true}, {Key: []byte("gone"), Delete: true},
 				{Key: []byte("hot"), Delete: true},
 			}
 		}
-		if cfg.Mode == "batch-rotate" {
+		if cfg.Mode == "group-delete" {
+			mutations = mutations[:2] // Two successful strict Deletes on distinct keys.
+		}
+		if strings.HasSuffix(cfg.Mode, "-rotate") {
 			for db.store.Current.ActiveCommittedEndOffset < opts.TargetSegmentBytes-2048 {
 				put("padding", strings.Repeat("x", 3000))
 			}
@@ -148,7 +151,30 @@ func runExtendedPowerCase(t *testing.T, cfg qualification.PowerCase, dir, output
 		}
 		emitBatch("INTENT", mutations)
 		armed.Store(true)
-		if cfg.Mode == "batch-delete" {
+		if strings.HasPrefix(cfg.Mode, "group-") {
+			// Reserve leadership without touching storage. All real callers
+			// enter through Put/Delete in witness order before the handoff.
+			before := db.Stats().WriteGroups
+			gate := &commitRequest{}
+			if !db.commits.enter(gate) {
+				t.Fatal("unexpected writer during group setup")
+			}
+			var calls []func() error
+			for _, m := range mutations {
+				calls = append(calls, func() error {
+					if m.Delete {
+						return db.Delete(m.Key)
+					}
+					return db.Put(m.Key, m.Value)
+				})
+			}
+			await := enqueueCommits(t, db, calls)
+			db.commits.finish([]*commitRequest{gate})
+			err = errors.Join(await()...)
+			if db.Stats().WriteGroups != before+1 {
+				t.Fatal("one admitted group must produce one publication")
+			}
+		} else if cfg.Mode == "batch-delete" {
 			var keys [][]byte
 			for _, m := range mutations {
 				keys = append(keys, m.Key)
@@ -220,7 +246,7 @@ func runExtendedPowerCase(t *testing.T, cfg qualification.PowerCase, dir, output
 				sealForCleaning(t, db)
 			}
 		}
-		if _, _, err := db.store.RetireAfterCheckpoint(); err != nil {
+		if _, _, err := db.store.RetireAfterCheckpoint(nil); err != nil {
 			t.Fatal(err)
 		}
 		inputs, _, blocked := selectCleaningInputs(db.store, opts.TargetSegmentBytes, db.store.CatalogEditBytes())
@@ -392,7 +418,7 @@ func TestExtendedQualificationPhaseReachability(t *testing.T) {
 		}
 		t.Fatal("unknown process-cut case")
 	}
-	for _, group := range []string{"batches", "staged", "cleaner", "ordered", "indexes", "repair"} {
+	for _, group := range []string{"batches", "groups", "staged", "cleaner", "ordered", "indexes", "repair"} {
 		cases, err := qualification.CampaignCases(group)
 		if err != nil {
 			t.Fatal(err)

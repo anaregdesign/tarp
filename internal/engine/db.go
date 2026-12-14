@@ -85,6 +85,8 @@ type DB struct {
 	cleaner      cleaner
 	staging      atomic.Bool // one ApplyStaged spool per DB
 	commitStats  *commitstats.Recorder
+	commits      commitQueue
+	scrubbing    atomic.Bool
 }
 
 // Open creates or reopens a database and starts automatic incremental compaction.
@@ -387,7 +389,7 @@ func (db *DB) Put(key, value []byte) (result error) {
 	if err := db.opts.checkSize(uint64(len(key)), uint64(len(value))); err != nil {
 		return err
 	}
-	return db.mutate(format.Put, key, value, attempt)
+	return db.submit(&commitRequest{op: "put", single: storage.MixedEntry{Kind: format.Put, Key: key, Value: value}, attempt: attempt})
 }
 
 // Delete durably removes one key. Missing keys return ErrNotFound without a write.
@@ -402,7 +404,7 @@ func (db *DB) Delete(key []byte) (result error) {
 	if len(key) == 0 {
 		return ErrEmptyKey
 	}
-	return db.mutate(format.Delete, key, nil, attempt)
+	return db.submit(&commitRequest{op: "delete", single: storage.MixedEntry{Kind: format.Delete, Key: key}, attempt: attempt})
 }
 
 // lockMutation notifies automatic maintenance of queued writers and returns the
@@ -504,10 +506,11 @@ func (db *DB) mutate(kind uint8, key, value []byte, attempt *commitstats.Attempt
 	return nil
 }
 
-// countWriteCommit runs once per published single or batch write under state.
+// countWriteCommit runs once per physical publication under state.
 func (db *DB) countWriteCommit(previousActive uint64) {
 	db.revision++
 	db.publishedSeq = db.store.Current.LastUserSequence
+	db.stats.WriteGroups++
 	db.stats.WriteCommits++
 	if db.store.Current.ActiveID != previousActive {
 		db.stats.SelectedSegments++
@@ -548,6 +551,9 @@ func (db *DB) applyMutation(kind uint8, entry ownedMutation, loc, old storage.Lo
 	if kind == format.Delete {
 		loc.Segment.DeleteBytes.Add(loc.RecordBytes)
 		db.stats.TombstoneBytes += uint64(loc.RecordBytes)
+		if tombstoneCheckpointDue(db.stats.LiveRecordBytes, db.stats.TombstoneBytes) {
+			db.notifyCleaner()
+		}
 		db.stats.LiveKeys--
 		db.cache.Delete(entry.key)
 	} else {
@@ -595,7 +601,7 @@ func (db *DB) Close() error {
 	<-db.parity.done
 	var checkpointErr error
 	if db.opts.IndexMode == IndexBTree && db.health() == nil {
-		checkpointErr = db.checkpointIndex(context.Background(), "checkpoint index", false, true)
+		checkpointErr = db.checkpointIndex(context.Background(), "checkpoint index", db.opts.OpenValidation == Indexed, true)
 	}
 	var parityErr error
 	if db.health() == nil {

@@ -2032,10 +2032,10 @@ func TestFullOpenDerivesOrderOnlyFromReplayedSnapshotRecords(t *testing.T) {
 		validation              OpenValidation
 		packed, unordered, tail bool
 	}{
-		{name: "memory replay with tail", mode: IndexMemory, tail: true},
-		{name: "btree replay", mode: IndexBTree},
-		{name: "unordered prefix", mode: IndexMemory, unordered: true},
-		{name: "full covered digest", mode: IndexBTree, packed: true},
+		{name: "memory replay with tail", validation: Full, mode: IndexMemory, tail: true},
+		{name: "btree replay", validation: Full, mode: IndexBTree},
+		{name: "unordered prefix", validation: Full, mode: IndexMemory, unordered: true},
+		{name: "full covered digest", validation: Full, mode: IndexBTree, packed: true},
 		{name: "indexed covered prefix", mode: IndexMemory, validation: Indexed, packed: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

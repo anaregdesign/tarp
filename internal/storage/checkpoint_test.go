@@ -104,7 +104,7 @@ func TestCheckpointRetriesOwnedOutputAfterHeaderAndDiscardFailures(t *testing.T)
 	if err = s.Rotate(); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err = s.RetireAfterCheckpoint(); err != nil {
+	if _, _, err = s.RetireAfterCheckpoint(nil); err != nil {
 		t.Fatal(err)
 	}
 	cap, err := s.Capture()
@@ -140,7 +140,7 @@ func TestCheckpointRetriesOwnedOutputAfterHeaderAndDiscardFailures(t *testing.T)
 	if !s.OrderedCleanupPending() {
 		t.Fatal("lost incomplete DATA retirement")
 	}
-	if _, _, err = s.RetireAfterCheckpoint(); err != nil || s.OrderedCleanupPending() {
+	if _, _, err = s.RetireAfterCheckpoint(nil); err != nil || s.OrderedCleanupPending() {
 		t.Fatalf("retry left work: %v", err)
 	}
 	if _, err = os.Stat(f.Path); !errors.Is(err, os.ErrNotExist) {

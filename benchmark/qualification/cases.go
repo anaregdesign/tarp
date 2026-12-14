@@ -100,15 +100,21 @@ func CampaignCases(group string) ([]PowerCase, error) {
 			}
 		}
 	}
-	for _, mode := range []string{"batch-put", "batch-delete", "batch-rotate"} {
-		extended("batches", mode, "data.write", "current.open", "current.rename", "current.dirsync")
-		if mode != "batch-rotate" {
-			extended("batches", mode, "data.sync")
+	for _, prefix := range []string{"batch", "group"} {
+		category := "batches"
+		if prefix == "group" {
+			category = "groups"
 		}
-		if mode == "batch-rotate" {
-			extended("batches", mode, "segment.write", "segment.sync", "catalog.write", "catalog.sync", "catalog.dirsync")
+		for _, operation := range []string{"put", "delete", "rotate"} {
+			mode := prefix + "-" + operation
+			extended(category, mode, "data.write", "current.open", "current.rename", "current.dirsync")
+			if operation == "rotate" {
+				extended(category, mode, "segment.write", "segment.sync", "catalog.write", "catalog.sync", "catalog.dirsync")
+			} else {
+				extended(category, mode, "data.sync")
+			}
+			extended(category, mode, "operation.ack")
 		}
-		extended("batches", mode, "operation.ack")
 	}
 	extended("staged", "staged-apply", "staged.data.sync", "staged.catalog.dirsync:after",
 		"staged.current.rename", "staged.current.dirsync", "operation.ack:after")

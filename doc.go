@@ -1,7 +1,8 @@
 // Package tarp implements a file-backed key-value store. One process owns the
 // database directory, and goroutines can share the open [DB]. Single-key
 // operations are linearizable. A call that publishes new records syncs the
-// DATA and commit frontier before returning success.
+// DATA and commit frontier before returning success. Concurrent calls can
+// share that publication in queue order. A lone writer starts immediately.
 //
 // # Opening a database and choosing codecs
 //
@@ -78,11 +79,11 @@
 // Allow temporary space for compaction and backups.
 //
 // [DB.CheckpointIndex] builds a standalone index checkpoint. [DB.RefreshIndex]
-// updates a usable checkpoint with changed DATA and an INDEX overlay. The
-// default [Full] validation checks all committed DATA during Open. [Indexed]
+// updates a usable checkpoint with changed DATA and an INDEX overlay.
+// [Full] validation checks all committed DATA during Open. The default [Indexed]
 // with B+tree can reuse authenticated INDEX pages and replay changed DATA
 // within its budget. Use [DB.IndexCheckpointStatus] to schedule refreshes and
 // [DB.RecoveryInfo] to report the path used at Open. Reads verify covered DATA
-// records.
+// records. [DB.Scrub] checks a pinned cut of committed DATA online.
 // See the repository's durability contract for storage assumptions.
 package tarp

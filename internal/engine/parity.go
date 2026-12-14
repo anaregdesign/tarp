@@ -52,7 +52,14 @@ func (db *DB) startMaintenance() {
 			case <-start:
 			}
 		}
+		inspectionDone := make(chan struct{})
+		go func() {
+			defer close(inspectionDone)
+			db.runInspection(ctx)
+		}()
 		db.runParity(ctx)
+		cancel()
+		<-inspectionDone
 	}()
 	db.notifyParity()
 }

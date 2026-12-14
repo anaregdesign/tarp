@@ -154,3 +154,62 @@ func TestMetricsTrackChargeSpillsAndPinnedRootGenerations(t *testing.T) {
 		t.Fatalf("released: %+v", after)
 	}
 }
+
+func TestRetirementBoundAndChunkReuse(t *testing.T) {
+	tr := openTest(t)
+	q := &tr.retired
+	const epochs = 72
+	const perEpoch = 333
+	var nextID uint64
+	for epoch := uint64(1); epoch <= epochs; epoch++ {
+		var log idLog
+		for range perEpoch {
+			nextID++
+			if err := log.add(tr.p, nextID); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := q.append(tr.p, epoch, &log); err != nil {
+			t.Fatal(err)
+		}
+		if err := log.close(); err != nil {
+			t.Fatal(err)
+		}
+		if epoch <= 9 {
+			continue
+		}
+		// Leave nine generations pinned while progressively recycling chunks.
+		for remaining := perEpoch; remaining > 0; remaining -= retirementBudget {
+			before := q.count
+			if err := q.collect(tr.p, epoch-8); err != nil {
+				t.Fatal(err)
+			}
+			if got := before - q.count; got != uint64(min(remaining, retirementBudget)) {
+				t.Fatalf("epoch %d collected %d IDs with %d eligible", epoch, got, remaining)
+			}
+		}
+		if q.count != 9*perEpoch || q.file.size > 5*retirementChunk {
+			t.Fatalf("pinned queue has %d IDs, %d bytes", q.count, q.file.size)
+		}
+	}
+	for q.count != 0 {
+		before := q.count
+		if err := q.collect(tr.p, epochs+1); err != nil {
+			t.Fatal(err)
+		}
+		if got := before - q.count; got != min(before, retirementBudget) {
+			t.Fatalf("post-release reclaimed %d out of %d", got, before)
+		}
+	}
+	if q.file.size != 0 {
+		t.Fatalf("queue retained %d bytes", q.file.size)
+	}
+	seen := make(map[uint64]bool)
+	for range nextID {
+		id, err := tr.p.allocate()
+		if err != nil || id == 0 || id > nextID || seen[id] {
+			t.Fatalf("bad recycled ID %d, %v", id, err)
+		}
+		seen[id] = true
+	}
+}

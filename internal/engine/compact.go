@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"errors"
+	"runtime"
 	"syscall"
 
 	"github.com/anaregdesign/tarp/internal/format"
@@ -337,10 +338,18 @@ func (db *DB) recheckUnavailableVersion(ctx context.Context, version *storage.Un
 // The caller holds the writer gate. Ordered checkpoints queue the old files
 // explicitly so cleanup does not need to traverse the selected directory.
 func (db *DB) cleanupCheckpoint(ordered bool) (int64, int64, error) {
-	if !ordered {
-		return db.store.Cleanup()
+	yield := func() error {
+		db.writer.Unlock()
+		if db.cleaner.writers.Load() != 0 {
+			runtime.Gosched()
+		}
+		db.writer.Lock()
+		return db.health()
 	}
-	return db.store.RetireAfterCheckpoint()
+	if !ordered {
+		return db.store.Cleanup(yield)
+	}
+	return db.store.RetireAfterCheckpoint(yield)
 }
 
 // cachedSource borrows immutable cache bytes only while the indexed version

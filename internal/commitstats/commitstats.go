@@ -29,10 +29,11 @@ const (
 	AppendPath
 	RotationPath
 	StagedPath
+	JoinedPath
 	pathCount
 )
 
-var pathNames = [...]string{"none", "append", "rotation", "staged"}
+var pathNames = [...]string{"none", "append", "rotation", "staged", "joined"}
 
 type Outcome uint8
 

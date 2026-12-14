@@ -185,6 +185,7 @@ func verifyVMCampaign(t *testing.T, cfg qualification.PowerCase, dir, output str
 			t.Fatal(err)
 		}
 	}
+	opts.OpenValidation = Full
 	db, err := OpenWithHooks(fullDir, opts, nil, parkedMaintenance())
 	if err != nil {
 		if cfg.Mode == "init" && !required && missingCurrent && errors.Is(err, ErrCorrupt) {

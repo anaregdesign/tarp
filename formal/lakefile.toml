@@ -1,0 +1,6 @@
+name = "tarp"
+defaultTargets = ["Tarp"]
+
+[[lean_lib]]
+name = "Tarp"
+leanOptions = { warningAsError = true }

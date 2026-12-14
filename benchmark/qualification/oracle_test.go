@@ -103,7 +103,7 @@ func TestExtendedCampaignGroupsAreBoundedAndDisjoint(t *testing.T) {
 	seen := make(map[string]bool)
 	var count int
 	for _, group := range []string{"initialize", "mutate", "checkpoint", "snapshots", "recovery", "exhaustion",
-		"batches", "staged", "cleaner", "ordered", "indexes", "repair", "pager"} {
+		"batches", "groups", "staged", "cleaner", "ordered", "indexes", "repair", "pager"} {
 		cases, err := CampaignCases(group)
 		if err != nil || len(cases) == 0 || len(cases) > 192 {
 			t.Fatalf("unbounded/empty campaign group %q: %d %v", group, len(cases), err)

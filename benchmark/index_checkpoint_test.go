@@ -198,6 +198,8 @@ func measureIndexOpen(t *testing.T, f indexFixture, name, cache, arm string, rou
 	}
 	if arm == "indexed" {
 		opts.OpenValidation = engine.Indexed
+	} else {
+		opts.OpenValidation = engine.Full
 	}
 	reads := map[string]int64{
 		"covered_segment_header": 0, "covered_encoded_records": 0,
