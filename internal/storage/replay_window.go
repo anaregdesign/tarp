@@ -87,7 +87,7 @@ func validateReadOnly(ctx context.Context, dir string, limit int64) (*Image, err
 }
 
 func validateBackupWindows(ctx context.Context, dir string, limit int64, spill imageVerifier) (*Image, error) {
-	image, err := readImageWith(ctx, dir, readBackupCurrent)
+	image, err := readImageWith(ctx, dir, readBackupCurrent, false)
 	if err != nil {
 		return nil, err
 	}

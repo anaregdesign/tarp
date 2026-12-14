@@ -281,6 +281,7 @@ func TestScanHandlesReadAtResults(t *testing.T) {
 }
 
 func FuzzDecoders(f *testing.F) {
+	anchor := Frontier{PublicationGeneration: 1, ManifestID: 2, ActiveID: 1, ActiveCommittedEndOffset: SegmentHeaderBytes}
 	data, sealed, _ := parityFixture(100)
 	parity := parityFor(f, data, sealed)
 	index := EncodeIndexCheckpoint(IndexCheckpoint{ID: 2, Bytes: 1024, IndexFileDigest: [32]byte{1}, CoveredLayoutFingerprint: [32]byte{2}})
@@ -298,7 +299,9 @@ func FuzzDecoders(f *testing.F) {
 			{ID: 3, DataFileDigest: [32]byte{3}, Bytes: 128, Kind: CleanedLogKind, FirstSequence: 3, LastSequence: 5},
 		}}),
 		EncodeRecord(Put, 1, []byte("k"), nil),
-		EncodeFrontier(Frontier{PublicationGeneration: 1, ManifestID: 2, ActiveID: 1, ActiveCommittedEndOffset: SegmentHeaderBytes}),
+		EncodeFrontier(anchor),
+		EncodeAnchor(anchor),
+		EncodeSelector(Selector{Current: anchor}),
 		EncodeBackup(Backup{}),
 	} {
 		f.Add(b)
@@ -306,6 +309,8 @@ func FuzzDecoders(f *testing.F) {
 	f.Fuzz(func(t *testing.T, b []byte) {
 		_, _ = DecodeSegmentHeader(b)
 		_, _ = DecodeFrontier(b)
+		_, _, _ = DecodeMarker(b, true)
+		_, _ = DecodeSelector(b, anchor)
 		_, _ = DecodeCatalog(b)
 		_, _ = DecodeCatalogEdit(b)
 		_, _ = DecodeIndexCheckpoint(b)

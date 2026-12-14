@@ -163,12 +163,12 @@ func (s *Store) repairSealedData(ctx context.Context, uuid [16]byte, entry forma
 
 func (s *Store) checkRepairRoot(uuid [16]byte) error {
 	s.markerMu.Lock()
+	defer s.markerMu.Unlock()
 	b, err := readCurrent(filepath.Join(s.Dir, "CURRENT"))
-	s.markerMu.Unlock()
 	if err != nil {
 		return err
 	}
-	current, err := format.DecodeFrontier(b)
+	current, _, err := resolveMarker(s.Dir, b, s.singleSync)
 	if err == nil && current.UUID != uuid {
 		return fmt.Errorf("%w: database identity changed during DATA repair", ErrCorrupt)
 	}

@@ -13,8 +13,8 @@ import (
 	"github.com/anaregdesign/tarp/internal/publication"
 )
 
-// A rename changes the entire frontier in one directory transaction. Nothing
-// in the marker inode changes. There is no older slot to fall back to on damage.
+// A rename changes the selected frontier or anchor in one directory
+// transaction. Nothing in the marker inode changes.
 var markerEncoding = base32.StdEncoding.WithPadding(base32.NoPadding)
 
 func markerName(f format.Frontier) string {
@@ -100,6 +100,10 @@ func (s *Store) publishFor(candidate format.Frontier, actor string) error {
 	if s.Current.PublicationGeneration == 0 {
 		return s.initializeCurrent(candidate)
 	}
+	return s.publishMarker(candidate, actor, false)
+}
+
+func (s *Store) publishMarker(candidate format.Frontier, actor string, activate bool) error {
 	path := filepath.Join(s.Dir, "CURRENT")
 	var dir *os.File
 	if err := s.IO.Do(actor+"current.open", func() (err error) {
@@ -111,8 +115,12 @@ func (s *Store) publishFor(candidate format.Frontier, actor string) error {
 		}
 		return fault("current.open", publication.NotApplied, true, err)
 	}
-	old := filepath.Join(path, markerName(s.Current))
-	next := filepath.Join(path, markerName(candidate))
+	var nextAnchor *format.Frontier
+	if activate {
+		nextAnchor = &candidate
+	}
+	old := filepath.Join(path, selectedName(s.Current, s.anchor))
+	next := filepath.Join(path, selectedName(candidate, nextAnchor))
 	if err := s.IO.Do(actor+"current.rename", func() error {
 		// Online repair checks root identity without taking the writer gate.
 		// It must not enumerate the marker during the rename.
@@ -125,6 +133,6 @@ func (s *Store) publishFor(candidate format.Frontier, actor string) error {
 	if err := errors.Join(s.IO.Sync(dir, actor+"current.dirsync"), dir.Close()); err != nil {
 		return fault("current.dirsync", publication.Unknown, true, err)
 	}
-	s.Current = candidate
+	s.Current, s.anchor = candidate, nextAnchor
 	return nil
 }

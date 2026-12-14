@@ -294,10 +294,14 @@ func CheckFrontierSignature(prefix []byte) error {
 }
 
 func DecodeFrontier(b []byte) (Frontier, error) {
-	var f Frontier
 	if err := CheckFrontierSignature(b); err != nil {
-		return f, err
+		return Frontier{}, err
 	}
+	return decodeFrontierBody(b)
+}
+
+func decodeFrontierBody(b []byte) (Frontier, error) {
+	var f Frontier
 	if len(b) != FrontierBytes {
 		return f, bad("frontier length")
 	}

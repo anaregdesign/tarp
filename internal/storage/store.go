@@ -122,8 +122,10 @@ type Location struct {
 }
 
 type Store struct {
-	markerMu    sync.Mutex  // Excludes marker renames from concurrent online repair root checks.
-	checkDamage atomic.Bool // Set by a read repair that discovers unavailable DATA.
+	markerMu    sync.Mutex       // Excludes marker and selector changes from online repair root checks.
+	singleSync  bool             // Deployment assertion captured at Open.
+	anchor      *format.Frontier // Physical marker when the active selector owns the end.
+	checkDamage atomic.Bool      // Set by a read repair that discovers unavailable DATA.
 	// DamageChanged wakes maintenance when known repair eligibility changes.
 	// The owner sets it once before starting any workers or serving requests.
 	DamageChanged         func(*DataSegment)
@@ -268,7 +270,7 @@ func lockStore(ctx context.Context, dir string, cfg Config, existingOnly bool, f
 	if err != nil {
 		return nil, err
 	}
-	s := &Store{Dir: absolute, Config: cfg, IO: fs, lock: lock, readers: newHandles(cfg.Handles), Segments: make(map[uint64]*DataSegment)}
+	s := &Store{Dir: absolute, Config: cfg, IO: fs, singleSync: platform.OrderedSelector(), lock: lock, readers: newHandles(cfg.Handles), Segments: make(map[uint64]*DataSegment)}
 	defer func() {
 		if result != nil {
 			result = errors.Join(result, s.Close())
@@ -321,7 +323,7 @@ func OpenIndexed(ctx context.Context, dir string, cfg Config, existingOnly bool,
 		}
 		s.Created = true
 	} else {
-		image, err = readImage(ctx, s.Dir)
+		image, err = readLiveImage(ctx, s.Dir, s.singleSync)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -329,6 +331,9 @@ func OpenIndexed(ctx context.Context, dir string, cfg Config, existingOnly bool,
 			image.openRead = s.IO.OpenRead
 		}
 		s.Current = image.Current
+		if image.selection != nil {
+			s.anchor = &image.selection.anchor
+		}
 		s.nextID = max(s.nextID, image.Catalog.Index.ID)
 		if err := s.inspectNames(ctx, entries, &listing); err != nil {
 			return nil, nil, err
@@ -427,6 +432,14 @@ func (s *Store) recover(ctx context.Context, image *Image, listing directoryList
 	}
 	// A previously interrupted marker rename may still be visible only in
 	// the page cache. Stabilize that choice before discarding any old files.
+	active, err := os.OpenFile(image.Segments[s.Current.ActiveID].Path, os.O_RDWR, 0)
+	if err != nil {
+		return err
+	}
+	s.active = active
+	if err := s.syncSelection(active); err != nil {
+		return err
+	}
 	if err := s.IO.SyncDir(filepath.Join(s.Dir, "CURRENT"), "recover.current.dirsync"); err != nil {
 		return err
 	}
@@ -447,11 +460,6 @@ func (s *Store) recover(ctx context.Context, image *Image, listing directoryList
 		}
 	}
 	s.LargestLiveValueBytes = image.LargestLiveValueBytes
-	active, err := os.OpenFile(s.Segments[s.Current.ActiveID].Path, os.O_RDWR, 0)
-	if err != nil {
-		return err
-	}
-	s.active = active
 	if s.Segments[s.Current.ActiveID].Size.Load() != s.Current.ActiveCommittedEndOffset {
 		if err := s.IO.Do("recover.truncate", func() error { return s.active.Truncate(s.Current.ActiveCommittedEndOffset) }); err != nil {
 			return err
@@ -500,7 +508,7 @@ func checkUninitializedDir(dir string, existingOnly bool) error {
 		if err != nil {
 			return requiredFileError("CURRENT", err)
 		}
-		if _, err := format.DecodeFrontier(b); err != nil {
+		if _, _, err := format.DecodeMarker(b, platform.OrderedSelector()); err != nil {
 			return fmt.Errorf("CURRENT: %w", err)
 		}
 		// CURRENT can only appear after LOCK during concurrent initialization.
@@ -806,19 +814,25 @@ func (s *Store) appendRecords(data appendData, lastSequence uint64, healthy func
 	if err := data.writeAt(s.active, offset, s.Segments[s.Current.ActiveID].activeDigest); err != nil {
 		return nil, 0, fault("data.write", publication.NotApplied, true, err)
 	}
-	attempt.Begin(commitstats.DataSync)
-	if err := s.IO.Sync(s.active, "data.sync"); err != nil {
-		return nil, 0, fault("data.sync", publication.NotApplied, true, err)
-	}
-	if err := healthy(); err != nil {
-		return nil, 0, fault("commit.health", publication.NotApplied, true, err)
-	}
-	attempt.Begin(commitstats.CurrentPublication)
 	candidate := s.Current
 	candidate.PublicationGeneration++
 	candidate.LastUserSequence, candidate.ActiveCommittedEndOffset = lastSequence, offset+data.size
-	if err := s.publish(candidate); err != nil {
-		return nil, 0, err
+	if s.singleSync {
+		if err := s.publishSelection(candidate, healthy, attempt); err != nil {
+			return nil, 0, err
+		}
+	} else {
+		attempt.Begin(commitstats.DataSync)
+		if err := s.IO.Sync(s.active, "data.sync"); err != nil {
+			return nil, 0, fault("data.sync", publication.NotApplied, true, err)
+		}
+		if err := healthy(); err != nil {
+			return nil, 0, fault("commit.health", publication.NotApplied, true, err)
+		}
+		attempt.Begin(commitstats.CurrentPublication)
+		if err := s.publish(candidate); err != nil {
+			return nil, 0, err
+		}
 	}
 	segment := s.Segments[s.Current.ActiveID]
 	segment.Size.Store(candidate.ActiveCommittedEndOffset)

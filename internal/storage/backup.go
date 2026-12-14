@@ -532,7 +532,7 @@ func verifySorted(ctx context.Context, dir, scratch string, limit int64) (verifi
 			result = errors.Join(result, &IndexWorkError{Err: err})
 		}
 	}()
-	image, err := readImageWith(ctx, dir, readBackupCurrent)
+	image, err := readImageWith(ctx, dir, readBackupCurrent, false)
 	if err != nil {
 		return nil, err
 	}
