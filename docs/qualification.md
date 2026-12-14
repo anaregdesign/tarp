@@ -107,7 +107,9 @@ minimum or the production support boundary.
 ## Optional isolated Linux functional testing
 
 Use macOS for local development and GitHub Actions for routine Linux coverage.
-Use this Docker procedure only when explicitly requested.
+For standalone functional testing, use this Docker procedure only when
+explicitly requested. The [standing benchmark authorization](measurements.md)
+also covers any Docker checks needed to set up or verify a measurement.
 
 ```sh
 docker run --rm --network none --cpus 2 --memory 2g --pids-limit 512 \

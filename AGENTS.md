@@ -31,7 +31,9 @@ Format changed Go files with `gofmt`, which uses tabs for indentation. Follow ex
 
 ## Testing Guidelines
 
-Run targeted tests on macOS during development. Leave Linux validation to GitHub Actions. Local Linux/Docker checks and full benchmarks require an explicit user request.
+Run targeted tests on macOS during development. Leave routine Linux validation to GitHub Actions. Local Linux/Docker functional checks outside a benchmark still require an explicit user request.
+
+Benchmarks are always authorized. Run relevant benchmarks, including full campaigns, smoke measurements, local Linux/Docker benchmarks and disposable VM measurement profiles, without asking for permission. Include the setup and validation needed to run them. Follow the [measurement guide](docs/measurements.md) and keep generated results outside the source tree.
 
 Run benchmarks in a container using only the latest stable Go release available at the start of the campaign. Use the same container image digest for all comparison arms and record the digest and exact `go version` in the results.
 
