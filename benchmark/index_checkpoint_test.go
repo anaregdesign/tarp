@@ -207,7 +207,17 @@ func measureIndexOpen(t *testing.T, f indexFixture, name, cache, arm string, rou
 		"replay_segment_header": 0, "replay_encoded_records": 0,
 		"index_checkpoint_file": 0,
 	}
-	probe := &storage.IO{OpenRead: func(k string, n int) { reads[k] += int64(n) }}
+	// An indexed open can retain a lazy reader. Stop charging reads when
+	// Open returns. Later state verification may touch the rest of the tree.
+	var mu sync.Mutex
+	counting := true
+	probe := &storage.IO{OpenRead: func(k string, n int) {
+		mu.Lock()
+		defer mu.Unlock()
+		if counting {
+			reads[k] += int64(n)
+		}
+	}}
 	conditionIndexFiles(t, dir, cache)
 	runtime.GC()
 	var db *engine.DB
@@ -217,6 +227,9 @@ func measureIndexOpen(t *testing.T, f indexFixture, name, cache, arm string, rou
 		start := time.Now()
 		db, err = checkpointOpen(dir, opts, probe)
 		openNS = time.Since(start).Nanoseconds()
+		mu.Lock()
+		counting = false
+		mu.Unlock()
 		return err
 	})
 	if err != nil {
@@ -226,13 +239,20 @@ func measureIndexOpen(t *testing.T, f indexFixture, name, cache, arm string, rou
 		t.Fatalf("Open returned %d live keys", count)
 	}
 	hit := arm != "replay" && name != "full_data_checkpoint_invalidated_index_checkpoint"
+	info := db.RecoveryInfo()
+	indexBytes := reads["index_checkpoint_file"]
 	if hit {
-		if reads["index_checkpoint_file"] != f.indexBytes || reads["log_suffix_encoded_records"] == 0 || reads["replay_encoded_records"] != 0 ||
-			(reads["covered_encoded_records"] == 0) != (arm == "indexed") {
-			t.Fatalf("%s expected a hit with a committed suffix: %v", arm, reads)
+		wantPath, validIndex := engine.RecoveryCheckpointReplay, indexBytes == f.indexBytes
+		if arm == "indexed" {
+			// This multi-page fixture needs only a checked subset of INDEX.
+			wantPath, validIndex = engine.RecoveryFastCheckpointReplay, indexBytes > 0 && indexBytes < f.indexBytes
 		}
-	} else if reads["replay_encoded_records"] == 0 || reads["index_checkpoint_file"] != 0 {
-		t.Fatalf("%s expected full authoritative replay: %v", arm, reads)
+		if info.Path != wantPath || !validIndex || reads["log_suffix_encoded_records"] == 0 || reads["replay_encoded_records"] != 0 ||
+			(reads["covered_encoded_records"] == 0) != (arm == "indexed") {
+			t.Fatalf("%s expected %s with a committed suffix, got %+v, INDEX size %d, reads %v", arm, wantPath, info, f.indexBytes, reads)
+		}
+	} else if info.Path != engine.RecoveryFullReplay || reads["replay_encoded_records"] == 0 || indexBytes != 0 {
+		t.Fatalf("%s expected full authoritative replay, got %+v, reads %v", arm, info, reads)
 	}
 	metrics := engine.Observe(db).IndexMetrics()
 	digest, count := measurementState(t, db)
@@ -252,6 +272,7 @@ func measureIndexOpen(t *testing.T, f indexFixture, name, cache, arm string, rou
 	}
 	checkpointRow(t, "open", map[string]any{
 		"fixture": name, "arm": arm, "os_page_cache": cache, "round": round, "index_checkpoint_imported": hit, "open_ns": openNS,
+		"recovery_path": info.Path, "recovery_reason": info.Reason,
 		"close_ns": closeNS, "read_bytes_by_region": reads, "data_read_bytes": dataBytes, "index_checkpoint_file_read_bytes": reads["index_checkpoint_file"],
 		"peak_heap_bytes": res.peakHeap, "heap_baseline_bytes": res.baselineHeap, "peak_scratch_bytes": res.peakScratch,
 		"resource_samples": res.samples, "foreground_pager_peak_scratch_bytes": metrics.ScratchPeakBytes,

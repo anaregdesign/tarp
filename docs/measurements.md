@@ -61,7 +61,11 @@ the then-default Memory backend with v0.8.0. The [disposable VM profiles](benchm
 record results for 64 B, 1 KiB and 4 KiB values. For index checkpoint Open
 measurements, `read_bytes_by_region` separates segment headers
 (`*_segment_header`), full encoded records including their headers
-(`*_encoded_records`), and bytes read from the INDEX file (`index_checkpoint_file`).
+(`*_encoded_records`), and bytes read from the INDEX file (`index_checkpoint_file`). Record the
+reported recovery path and reason. In the multi-page fixture an Indexed hit
+reads a strict subset of the INDEX, while Full reads the complete INDEX.
+Stop collecting Open reads before the independent logical digest check.
+All paths must reproduce the entire state.
 
 At `c495e44`, a hosted Linux/ext4 run on 131,072 keys measured a median
 round p99 of 0.428 ms for cold Get and 2.077 ms for Put during manual Compact,
