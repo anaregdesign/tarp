@@ -941,3 +941,33 @@ func TestManualCompactPreemptsAutomaticRecoveryBeforePublication(t *testing.T) {
 	wantValue(t, db, "lost", "replacement")
 	wantValue(t, db, "keep", "healthy")
 }
+
+func TestTombstoneCheckpointRetainsPinnedVersions(t *testing.T) {
+	if tombstoneCheckpointDue(0, (16<<20)-1) || tombstoneCheckpointDue(128<<20, 16<<20) || !tombstoneCheckpointDue(128<<20, 32<<20) {
+		t.Fatal("unexpected tombstone checkpoint threshold")
+	}
+	db := newTestDBWithHooks(t, Options{}, nil, parkedMaintenance())
+	mustPut(t, db, "old", "kept until release")
+	mustPut(t, db, "live", "kept")
+	snap, err := db.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer snap.Close()
+	if err := db.Delete([]byte("old")); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.autoCheckpoint(t.Context(), keyOrder); err != nil {
+		t.Fatal(err)
+	}
+	if s := db.Stats(); s.TombstoneBytes != 0 || s.LiveKeys != 1 {
+		t.Fatalf("uncollected tombstones: %+v", s)
+	}
+	if old, err := snap.Get([]byte("old")); err != nil || string(old) != "kept until release" {
+		t.Fatalf("snapshot = %q, %v", old, err)
+	}
+	if _, err := db.Get([]byte("old")); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("old key = %v", err)
+	}
+	wantValue(t, db, "live", "kept")
+}

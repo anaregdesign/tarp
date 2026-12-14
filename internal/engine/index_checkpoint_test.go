@@ -108,7 +108,7 @@ func TestCheckpointIndexConcurrentRotationPreservesTail(t *testing.T) {
 			}
 			if point == "index.dirsync:before" {
 				db.writer.Lock()
-				_, _, err := db.store.Cleanup()
+				_, _, err := db.store.Cleanup(nil)
 				db.writer.Unlock()
 				if err != nil {
 					close(resume)
@@ -186,7 +186,7 @@ func TestRefreshIndexConcurrentRotationPreservesTail(t *testing.T) {
 	mustPut(t, db, "b", "tail-b")
 	sealForCleaning(t, db)
 	db.writer.Lock()
-	_, _, err := db.store.Cleanup()
+	_, _, err := db.store.Cleanup(nil)
 	db.writer.Unlock()
 	if err != nil {
 		t.Fatal(err)

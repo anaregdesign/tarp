@@ -83,8 +83,8 @@ index/cache visibility and exact global MRU updates. Disk I/O, waiting for a
 writer/read handle, and full-value copying do not happen under the state mutex.
 BatchGet captures the Value LRU and index under the publication gate. Cold index lookups execute outside the state mutex. It returns results
 in input order and preserves cache recency. BatchPut and BatchDelete publish
-all index and cache updates under one state lock. Each separate API call has
-its own linearization point.
+all index and cache updates under one state lock. Concurrent calls in a group
+linearize in FIFO order at the shared visibility boundary.
 
 Hits capture immutable cached bytes under state and return a copy outside it.
 Misses pin an indexed location, perform positional checked I/O outside state,
@@ -103,7 +103,22 @@ For units, identifiers and lifetimes, see the [storage terminology](terminology.
 The segmented full-value log supplies the WAL/recovery role; there is no second
 duplicate-value redo WAL. A backup is not a WAL.
 
-For an ordinary mutation:
+Ordinary Put, Delete, BatchPut, BatchDelete and Apply submissions share a
+per-DB FIFO. The idle leader proceeds immediately. Under load the next leader
+takes the ready prefix up to 64 calls, 4,096 input records after per-call
+normalization and 4 MiB of estimated encoded records, within the segment
+limit. Estimate before dropping absent Deletes. An individually legal request
+that exceeds these group limits runs alone. Up to 128 ready callers can queue.
+Additional callers wait for room. ApplyStaged takes the writer gate separately.
+
+The leader evaluates Delete membership against the committed state plus
+the accepted requests so far. A failed strict Delete batch keeps its original
+missing input index and contributes no changes. Mixed Apply skips absent
+Deletes. Writes to the same key across calls keep their individual sequences.
+When an earlier change is unconfirmed, a no-op or rejected request whose
+result depended on it reports NotApplied with the predecessor failure.
+
+For an ordinary group, perform the following steps.
 
 1. Reject invalid or oversized input. The caller keeps the input stable through return.
 2. Under the writer gate, own the key and stage its index change at the intended DATA address. Append the record at that address.
@@ -115,19 +130,21 @@ For an ordinary mutation:
    under the state lock, then return nil. Writers waiting for the gate retain
    their callers' input slices.
 
-An ordinary nonrotating commit uses two sync barriers per batch, including
-a batch of one. Before rename, only the old frontier is selected. Between
+An ordinary nonrotating commit uses two sync barriers per group, including
+a group of one. Before rename, only the old frontier is selected. Between
 rename and a successful directory sync, a crash can leave either complete
 frontier. After sync, the new frontier survives even if the caller has yet to
 receive its acknowledgment. The writer gate covers the entire transition,
 including fail-stop on uncertainty. Online repair serializes its marker
 inspection with the rename to avoid a mixed directory listing.
-There is no asynchronous acknowledgment, disabled-sync setting, or group commit.
+There is no asynchronous acknowledgment or disabled-sync setting. The
+[formal model](../formal/Tarp.lean) and [group contract](bounded-durability.md)
+explain the assumptions and the distinction between logical and physical work.
 When an append would take a nonempty log past its target (256 MiB by default),
-tarp writes the new segment header and first record, then syncs them together.
+Tarp writes the new segment header and initial group, then syncs them together.
 It writes and syncs a catalog edit and syncs the directory before renaming
 the `CURRENT` marker. This one frontier publication selects both the new active log and
-the committed record. Sealing for a full DATA checkpoint instead selects an empty
+the committed records. Sealing for a full DATA checkpoint instead selects an empty
 active log at the existing sequence. Sequences, generations and file IDs never wrap.
 No record spans files or overwrites previously committed bytes.
 
@@ -251,7 +268,15 @@ uncertainty or supply the first durability barrier.
 
 ## Maintenance, capacity, and backup
 
-On fresh Open and reopen, the worker first considers single-segment cleaning of selected sealed DATA segments.
+Incremental cleaning retains tombstones. To retire them, a healthy worker can
+build a key-ordered DATA checkpoint once encoded Delete bytes reach
+`max(16 MiB, floor(live record bytes / 4))`. Require a free-space sample of at
+least twice the live record bytes plus 16 MiB. A concurrent backup, manual
+checkpoint or known DATA damage can defer this work. A sample cannot guarantee
+that the volume has enough staging space. Report failures through
+`AutoCompactionStatus`. Pins can delay unlink even after success.
+
+Otherwise the worker first considers single-segment cleaning of selected sealed DATA segments.
 Per-file live Put and required Delete byte counts estimate replacement size.
 For a candidate with source bytes S and estimated bytes to write W (including
 metadata), the initial eligibility rule is `W <= S/2`. Among eligible single
@@ -306,6 +331,11 @@ An uncertain publication fail-stops while the writer gate is still held and
 retains both layouts for validated reopen. After durable publication, remapping
 checks file, offset and sequence so later changes win. Reclamation waits for all
 pins. No incremental publication advances the user sequence.
+
+Manual checkpoint cleanup yields the writer gate after every 16 directory
+objects or known retirement candidates. One DATA candidate may own a PARITY
+file too. Directory listing, catalog capture and publication can still grow
+with segment count. Pin release itself never unlinks files.
 
 Manual `Compact(ctx)` builds a full DATA checkpoint. It durably captures the
 complete DATA history through the checkpoint cutoff sequence `C`, validates
@@ -590,6 +620,24 @@ the final result is known. The report uses one range per disjoint damaged area.
 
 ## Index checkpoints
 
+Indexed is the default. On B+tree handles a periodic check every minute
+requests RefreshIndex when the selected DATA reaches 1 GiB and either
+checkpoint metadata is unusable or at least 1 GiB has changed. This is
+best effort. An active backup can defer it, and a crash or insufficient
+refresh capacity can still require a full replay. Indexed B+tree Close tries
+the incremental build when an update is needed. Full B+tree Close builds a
+standalone base when stale.
+
+`Scrub(ctx)` captures the selected layout and active-prefix digest under
+the writer gate. The scan uses one pinned cut and a 32 KiB read buffer.
+Digest checks include superseded DATA. Correctable sealed damage is retried
+against verified PARITY. Active damage stops the DB. A concurrent scrub
+returns ErrBusy. A background pass runs every 24 hours of open time and
+paces its reads during backup or foreground writes. Use explicit Scrub to
+obtain the result, Full on reopen to check the complete selected state, and
+VerifyBackup for an independent archive. Deferred checking can delay
+discovery of latent corruption.
+
 `CheckpointIndex` seals a nonempty active log under the writer gate and pins
 the captured DATA. It shares the maintenance slot with compaction. Foreground
 writes and rotation can proceed while a private B+tree is bulk-built from the
@@ -636,6 +684,15 @@ cleaner, refreshes the checkpoint if needed, and releases the lock even on
 error. Memory handles checkpoint explicitly.
 
 ## Runtime index and scratch space
+
+The B+tree tracks pinned root generations in order. Each writer examines the
+oldest pin in constant time and reclaims up to 256 IDs from the deferred
+retirement queue. A view releasing the oldest generation with more than
+256 retired pages can trigger a background drain in the same bounded slices.
+The queue reuses linked 16 KiB scratch chunks without copying its entire
+remaining suffix. Finalization of the preceding transaction's private log
+can still scale with that transaction. This bound concerns accumulated
+deferred work from old snapshots.
 
 The backend is selected per Open. A B+tree stores pointer-free DATA addresses
 in process-private scratch files or reuses pages from the selected immutable

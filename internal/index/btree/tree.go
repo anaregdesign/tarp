@@ -17,7 +17,9 @@ type tree struct {
 	mu                   sync.Mutex
 	root, rootGeneration uint64
 	count                int
-	views                map[uint64]int
+	oldest, newest       *rootPin
+	pinnedGenerations    uint64
+	sweeping             bool
 	activeViews          uint64
 	retiredPages         atomic.Uint64
 	closed               bool
@@ -49,7 +51,7 @@ func newTree(dir string, budget int64, pool *cache.PoolPageSpace) (index.Backend
 		return nil, err
 	}
 	p.pool = pool
-	return &tree{p: p, rootGeneration: 1, views: make(map[uint64]int), stopped: make(chan struct{}), reads: newReadWorkspace(p.budget)}, nil
+	return &tree{p: p, rootGeneration: 1, stopped: make(chan struct{}), reads: newReadWorkspace(p.budget)}, nil
 }
 
 func (t *tree) PurgeCleanPages() {
@@ -61,7 +63,7 @@ func (t *tree) Metrics() index.Metrics {
 	m := t.p.metrics()
 	t.mu.Lock()
 	m.ActiveViews = t.activeViews
-	m.PinnedRootGenerations = uint64(len(t.views))
+	m.PinnedRootGenerations = t.pinnedGenerations
 	t.mu.Unlock()
 	m.RetiredPages = t.retiredPages.Load()
 	t.reads.metrics(&m)
@@ -75,7 +77,18 @@ func (t *tree) View() index.View {
 	if t.closed {
 		v.rootGeneration = 0
 	} else {
-		t.views[v.rootGeneration]++
+		if t.newest == nil || t.newest.generation != v.rootGeneration {
+			v.owned = rootPin{generation: v.rootGeneration, prev: t.newest}
+			if t.newest == nil {
+				t.oldest = &v.owned
+			} else {
+				t.newest.next = &v.owned
+			}
+			t.newest = &v.owned
+			t.pinnedGenerations++
+		}
+		v.pin = t.newest
+		v.pin.refs++
 		t.activeViews++
 	}
 	return v
@@ -89,10 +102,7 @@ func (t *tree) Begin() index.Tx {
 	t.writer.Lock()
 	t.mu.Lock()
 	root, count, rootGeneration := t.root, t.count, t.rootGeneration
-	oldestRootGeneration := rootGeneration
-	for g := range t.views {
-		oldestRootGeneration = min(oldestRootGeneration, g)
-	}
+	oldestRootGeneration := t.oldestGeneration()
 	closed := t.closed
 	t.mu.Unlock()
 	var err error
@@ -123,7 +133,7 @@ func (t *tree) reclaim(oldestRootGeneration uint64) error {
 		err = errors.Join(err, prev.old.close(), prev.allocated.close())
 		t.pending = nil
 	}
-	t.retiredPages.Store(uint64((t.retired.end - t.retired.start) / 16))
+	t.retiredPages.Store(t.retired.count)
 	return err
 }
 func (t *tree) Close() error {
@@ -148,7 +158,23 @@ func (t *tree) Close() error {
 	return errors.Join(err, t.p.close())
 }
 
+// Roots are published monotonically. A view pins the newest generation and
+// an arbitrary close unlinks exactly one node. Begin reads the oldest in O(1).
+type rootPin struct {
+	generation, refs uint64
+	prev, next       *rootPin
+}
+
+func (t *tree) oldestGeneration() uint64 {
+	if t.oldest == nil {
+		return t.rootGeneration
+	}
+	return t.oldest.generation
+}
+
 type view struct {
+	pin                  *rootPin
+	owned                rootPin
 	tree                 *tree
 	root, rootGeneration uint64
 }
@@ -158,16 +184,65 @@ func (v *view) Close() {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if v.rootGeneration != 0 {
-		g := v.rootGeneration
 		v.rootGeneration = 0
 		t.activeViews--
-		if n := t.views[g]; n <= 1 {
-			delete(t.views, g)
+		p := v.pin
+		v.pin = nil
+		p.refs--
+		if p.refs != 0 {
+			return
+		}
+		oldest := p == t.oldest
+		if p.prev == nil {
+			t.oldest = p.next
 		} else {
-			t.views[g] = n - 1
+			p.prev.next = p.next
+		}
+		if p.next == nil {
+			t.newest = p.prev
+		} else {
+			p.next.prev = p.prev
+		}
+		p.prev, p.next = nil, nil
+		t.pinnedGenerations--
+		if oldest && !t.closed && !t.sweeping && t.retiredPages.Load() > retirementBudget {
+			t.sweeping = true
+			go t.sweepRetired()
 		}
 	}
 }
+
+// Spill reclamation can continue even after the last writer exits. Drop the
+// writer lock after each bounded slice. Close takes that same lock before
+// closing the scratch files.
+func (t *tree) sweepRetired() {
+	for {
+		t.writer.Lock()
+		t.mu.Lock()
+		oldest := t.oldestGeneration()
+		if t.closed || t.allocErr != nil || t.retired.count == 0 {
+			t.sweeping = false
+			t.mu.Unlock()
+			t.writer.Unlock()
+			return
+		}
+		t.mu.Unlock()
+		before := t.retired.count
+		t.allocErr = t.retired.collect(t.p, oldest)
+		t.retiredPages.Add(^(before - t.retired.count) + 1)
+		t.mu.Lock()
+		stop := t.retired.count == before && t.oldestGeneration() == oldest
+		if stop {
+			t.sweeping = false
+		}
+		t.mu.Unlock()
+		t.writer.Unlock()
+		if stop {
+			return
+		}
+	}
+}
+
 func (v *view) valid() bool {
 	v.tree.mu.Lock()
 	defer v.tree.mu.Unlock()

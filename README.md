@@ -70,7 +70,14 @@ backup format. These can change between releases. See the
 
 The parent directory must exist. One process exclusively owns a directory, while
 its `DB` supports concurrent goroutines without caller locks. Individual key operations are linearizable. Each batch call operates on its
-keys atomically. Separate calls have their own publication or read points.
+keys atomically. Concurrent writes can share one durable publication.
+The first ready writer starts immediately. A group can include up to 64 queued
+calls, 4,096 records and 4 MiB of encoded DATA subject to the segment limit.
+Larger legal requests run alone. A FIFO holds at most 128 waiting requests,
+with backpressure on additional callers. The DB holds caller-owned inputs
+until return. See [durable groups and bounded maintenance](docs/bounded-durability.md).
+Use the change in `Stats.WriteCommits` divided by the change in
+`Stats.WriteGroups` to measure logical writes per publication.
 
 Use `OpenExisting(ctx, dir, opts)` when a missing database is an error, for
 example when opening a restored database or checking a service's configured
@@ -567,14 +574,15 @@ hold previous B+tree root generations and retired DATA segments on disk.
 
 `db.CheckpointIndex(ctx)` builds a standalone packed INDEX from the captured
 DATA history. It seals a nonempty active log and lets writes continue during
-the build. A healthy B+tree handle also builds a full checkpoint on `Close`
-when its index checkpoint needs updating. Size the volume for the build
+the build. A healthy B+tree handle refreshes a stale checkpoint on `Close`.
+The default Indexed mode tries an incremental refresh first. A new base can
+still require a full DATA pass. Size the volume for the build
 workspace and the new INDEX, and allow for this Close time.
 
 | `Options.OpenValidation` | Work done during Open |
 | --- | --- |
-| `tarp.Full` (default) | Verify every committed DATA byte. Import a usable standalone INDEX eagerly and apply later commits. A layered INDEX uses authoritative DATA replay. |
-| `tarp.Indexed` | With B+tree, authenticate INDEX metadata, verify selected DATA headers, and replay bounded changed DATA. Authenticate individual INDEX pages on access. The memory backend imports a usable standalone checkpoint eagerly and rebuilds from DATA for a layered INDEX. |
+| `tarp.Full` | Verify every committed DATA byte. Import a usable standalone INDEX eagerly and apply later commits. A layered INDEX uses authoritative DATA replay. |
+| `tarp.Indexed` (default) | With B+tree, authenticate INDEX metadata, verify selected DATA headers, and replay bounded changed DATA. Authenticate individual INDEX pages on access. The memory backend imports a usable standalone checkpoint eagerly and rebuilds from DATA for a layered INDEX. |
 
 `Indexed` can defer detection of disk damage. A value read verifies the record's
 identity and CRC. `Keys` and `KeysPrefix` enumerate keys without reading DATA. Reopen
@@ -590,8 +598,12 @@ independently verifiable. See the [format](docs/format.md),
 
 ### Refreshing the index on long-running databases
 
-Call `db.RefreshIndex(ctx)` periodically when you rely on fast B+tree `Indexed`
-reopen. With a usable checkpoint, it replays newly selected DATA and cleaner
+On Indexed B+tree handles a worker checks once a minute for at least 1 GiB
+of selected DATA with no usable checkpoint, or that much changed DATA. It
+requests an incremental refresh when eligible. Backup and other maintenance
+can defer this work. A long-running build or a fast writer can exceed the
+4 GiB replay budget. For explicit scheduling call `db.RefreshIndex(ctx)`.
+With a usable checkpoint, it replays newly selected DATA and cleaner
 replacements and publishes newly allocated B+tree pages in an immutable INDEX
 overlay. It also writes the covered layout and accounting metadata. If the
 checkpoint is unusable or incremental work exceeds its limits, RefreshIndex
@@ -630,7 +642,7 @@ the commit sync protocol.
 
 | Option | Default | What the limit applies to |
 | --- | ---: | --- |
-| `OpenValidation` | `Full` | Select how Open verifies DATA covered by an index checkpoint. Both runtime backends support both validation modes. |
+| `OpenValidation` | `Indexed` | Select how Open verifies DATA covered by an index checkpoint. Both runtime backends support both validation modes. |
 | `IndexMode` | `IndexBTree` | Selects a built-in key index for this Open. |
 | `BTreeMemoryBudgetBytes` | 128 MiB standalone, 8 MiB with `CachePool` | DB-local B+tree workspace and dirty write-back budget, minimum 1 MiB. Leave zero for `IndexMemory`. |
 | `ValueCacheBudgetBytes` | 128 MiB standalone, ignored with `CachePool` | Logical charge of keys, values and entry metadata in the per-DB value LRU when `CachePool` is nil. Larger entries up to `MaxRecordBytes` bypass cache insertion. |
@@ -773,6 +785,11 @@ limits, then publishes a new closed database. Existing destinations, even empty
 directories, are never replaced. Parents must be caller-controlled; destinations
 must be outside the source. Backups must be immutable during restore.
 
+The cleaner can also build a key-ordered DATA checkpoint to discard accumulated
+Delete records. It considers one when tombstones reach both 16 MiB and one
+quarter of live record bytes, subject to available space, backup and health.
+Snapshot pins can delay actual file removal.
+
 The worker seeds the initial cleaner inventory in batches of up to 128 catalog
 entries after Open starts it. Each pass considers a bounded set of candidates
 in this policy order.
@@ -836,6 +853,13 @@ See the [runnable example](doc_test.go) and
 [key-ordered compaction and measurements](docs/key-ordered-compaction.md).
 
 ### Recovering damaged DATA
+
+`db.Scrub(ctx)` checks the captured committed DATA digests, including obsolete
+records and the active prefix. Writes can continue during the scan. It uses
+the same verified repair path for damaged sealed files as a read. A long-lived
+handle attempts a background scrub every 24 hours. Call Scrub explicitly to
+observe the result. This does not replace `VerifyBackup` for archived files
+or `Full` startup validation. Never treat a failed check as a missing key.
 
 Every open DB generates PARITY sidecars for sealed DATA in the background.
 Healthy reads and ordinary commits do no parity I/O. To protect the current

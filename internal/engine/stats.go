@@ -24,6 +24,7 @@ type Stats struct {
 	MissingKeyLookups       uint64 // Lookups absent from the live index since Open, counting each key once per Get or BatchGet call.
 	BatchGetDuplicateInputs uint64 // Input positions beyond the first for each encoded key at BatchGet snapshot capture.
 	WriteCommits            uint64 // Foreground write calls published in memory since Open.
+	WriteGroups             uint64 // Nonempty foreground groups published since Open.
 	WrittenRecords          uint64 // Foreground Put and Delete records in those commits.
 }
 

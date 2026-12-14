@@ -469,11 +469,75 @@ func (l *idLog) close() error {
 	return nil
 }
 
-// retireQueue stores obsolete IDs on disk while snapshots can still see them.
-// Epochs are monotonic; a reader registers before publication releases a root.
+// A retired page stays in a spillable FIFO until no pinned root can see
+// it. Recycle entire linked chunks in the scratch file. Moving the remaining
+// suffix would make a foreground writer pay for every overlapping snapshot.
+const (
+	retirementBudget  = 256
+	retirementChunk   = 16 << 10
+	retirementPayload = retirementChunk - 16 // last slot links the next chunk
+)
+
 type retireQueue struct {
 	file       *countedFile
 	start, end int64
+	free       int64 // one-based offset of the first reusable chunk, zero if none
+	count      uint64
+}
+
+func (q *retireQueue) link(offset, next int64) error {
+	var buf [8]byte
+	order.PutUint64(buf[:], uint64(next))
+	_, err := q.file.WriteAt(buf[:], offset+retirementPayload)
+	return err
+}
+
+func (q *retireQueue) next(offset int64) (int64, error) {
+	var buf [8]byte
+	if _, err := q.file.ReadAt(buf[:], offset+retirementPayload); err != nil {
+		return 0, err
+	}
+	link := int64(order.Uint64(buf[:]))
+	if link != 0 && (link < 1 || link > q.file.size || (link-1)%retirementChunk != 0 || link == offset+1) {
+		return 0, errPage
+	}
+	return link, nil
+}
+
+func (q *retireQueue) enqueue(b []byte) error {
+	for len(b) > 0 {
+		available := retirementPayload - q.end%retirementChunk
+		if available == 0 {
+			var next int64
+			if q.free != 0 {
+				next = q.free - 1
+				var err error
+				q.free, err = q.next(next)
+				if err != nil {
+					return err
+				}
+			} else {
+				// A previously recycled tail can end below the high-water mark.
+				if q.file.size > math.MaxInt64-retirementChunk {
+					return errPage
+				}
+				next = (q.file.size + retirementChunk - 1) / retirementChunk * retirementChunk
+			}
+			if err := q.link(q.end-retirementPayload, next+1); err != nil {
+				return err
+			}
+			q.end = next
+			available = retirementPayload
+		}
+		n := min(int64(len(b)), available)
+		if _, err := q.file.WriteAt(b[:n], q.end); err != nil {
+			return err
+		}
+		q.end += n
+		q.count += uint64(n / 16)
+		b = b[n:]
+	}
+	return nil
 }
 
 func (q *retireQueue) append(s *pager, rootGeneration uint64, l *idLog) error {
@@ -493,10 +557,9 @@ func (q *retireQueue) append(s *pager, rootGeneration uint64, l *idLog) error {
 		if used == 0 {
 			return nil
 		}
-		if _, err := q.file.WriteAt(buf[:used], q.end); err != nil {
+		if err := q.enqueue(buf[:used]); err != nil {
 			return err
 		}
-		q.end += int64(used)
 		used = 0
 		return nil
 	}
@@ -514,52 +577,49 @@ func (q *retireQueue) append(s *pager, rootGeneration uint64, l *idLog) error {
 	}
 	return flush()
 }
+
+// collect charges each retired page once. Neither the number of older roots
+// released together nor the number of still-pinned pages increases the cap.
 func (q *retireQueue) collect(s *pager, oldestRootGeneration uint64) error {
-	if q.start >= q.end {
-		return nil
-	}
 	var buf [2048]byte
-	for q.start < q.end {
-		n := min(int64(len(buf)), q.end-q.start)
+	remaining := retirementBudget
+	for remaining > 0 && q.count != 0 {
+		available := retirementPayload - q.start%retirementChunk
+		if available == 0 {
+			head := q.start - retirementPayload
+			next, err := q.next(head)
+			if err != nil {
+				return err
+			}
+			if next == 0 {
+				return errPage
+			}
+			if err := q.link(head, q.free); err != nil {
+				return err
+			}
+			q.free = head + 1
+			q.start = next - 1
+			available = retirementPayload
+		}
+		n := min(int64(len(buf)), available, int64(remaining)*16, int64(q.count)*16)
 		if _, err := q.file.ReadAt(buf[:n], q.start); err != nil {
 			return err
 		}
 		for i := 0; i < int(n); i += 16 {
 			if order.Uint64(buf[i:]) >= oldestRootGeneration {
-				return q.compact()
+				return nil
 			}
 			if err := s.release(order.Uint64(buf[i+8:])); err != nil {
 				return err
 			}
 			q.start += 16
+			q.count--
+			remaining--
+		}
+		if q.count == 0 {
+			q.start, q.end, q.free = 0, 0, 0
+			return q.file.Truncate(0)
 		}
 	}
-	q.start, q.end = 0, 0
-	return q.file.Truncate(0)
-}
-
-// Overlapping readers may keep the queue nonempty forever. Move the live
-// suffix forward occasionally so consumed records never accumulate on disk.
-func (q *retireQueue) compact() error {
-	if q.start < 64<<10 || q.start < q.end-q.start {
-		return nil
-	}
-	var buf [8192]byte
-	var dst int64
-	for src := q.start; src < q.end; {
-		n := min(int64(len(buf)), q.end-src)
-		if _, err := q.file.ReadAt(buf[:n], src); err != nil {
-			return err
-		}
-		if _, err := q.file.WriteAt(buf[:n], dst); err != nil {
-			return err
-		}
-		dst += n
-		src += n
-	}
-	if err := q.file.Truncate(dst); err != nil {
-		return err
-	}
-	q.start, q.end = 0, dst
 	return nil
 }

@@ -461,7 +461,7 @@ func (s *Store) recover(ctx context.Context, image *Image, listing directoryList
 		}
 		s.Segments[s.Current.ActiveID].Size.Store(s.Current.ActiveCommittedEndOffset)
 	}
-	if _, _, err := s.cleanupValidated(ctx, listing.objects); err != nil {
+	if _, _, err := s.cleanupValidated(ctx, listing.objects, nil); err != nil {
 		return err
 	}
 	if err := ctx.Err(); err != nil {
@@ -943,7 +943,7 @@ func (s *Store) inspectNames(ctx context.Context, entries []os.DirEntry, listing
 }
 
 // Cleanup runs under the writer gate. Releasing a segment pin performs no I/O.
-func (s *Store) Cleanup() (removed, pinned int64, result error) {
+func (s *Store) Cleanup(yield func() error) (removed, pinned int64, result error) {
 	entries, err := os.ReadDir(s.Dir)
 	if err != nil {
 		return 0, 0, err
@@ -953,18 +953,25 @@ func (s *Store) Cleanup() (removed, pinned int64, result error) {
 	if err := s.inspectNames(ctx, entries, &listing); err != nil {
 		return 0, 0, err
 	}
-	return s.cleanupValidated(ctx, listing.objects)
+	return s.cleanupValidated(ctx, listing.objects, yield)
 }
 
 // The caller validates the entire listing before truncating or unlinking any file.
-func (s *Store) cleanupValidated(ctx context.Context, objects []directoryObject) (removed, pinned int64, result error) {
+func (s *Store) cleanupValidated(ctx context.Context, objects []directoryObject, yield func() error) (removed, pinned int64, result error) {
 	selected := map[uint64]bool{s.Current.ActiveID: true}
 	for f := range s.catalogEntries.All() {
 		if f.HasPhysicalFile() {
 			selected[f.ID] = true
 		}
 	}
-	for _, obj := range objects {
+	// A checkpoint owns the cleaner slot. Foreground publications can
+	// append new object IDs while it yields, never reuse an existing ID.
+	for i, obj := range objects {
+		if yield != nil && i > 0 && i%16 == 0 {
+			if err := yield(); err != nil {
+				return removed, pinned, errors.Join(err, s.syncRetirements("cleanup.dirsync"))
+			}
+		}
 		if err := ctx.Err(); err != nil {
 			return removed, pinned, errors.Join(err, s.syncRetirements("cleanup.dirsync"))
 		}

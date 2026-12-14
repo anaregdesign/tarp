@@ -170,7 +170,7 @@ Recorded controls:
 `tarpqual -list-cases all` prints the named matrix without starting a guest.
 The optional `campaign` mode first reruns the independent device controls,
 then executes a selected group (`smoke`, `initialize`, `mutate`, `checkpoint`,
-`snapshots`, `recovery`, `exhaustion`, `batches`, `staged`, `cleaner`, `ordered`, `indexes`,
+`snapshots`, `recovery`, `exhaustion`, `batches`, `groups`, `staged`, `cleaner`, `ordered`, `indexes`,
 `repair`, or `pager`). `all` enumerates the complete catalog, which exceeds the
 192-case execution limit; select a bounded group or an exact case. A single exact case name can be selected
 for reproduction. Each case has a disclosed seed and occurrence, a fresh
@@ -184,6 +184,12 @@ gh workflow run qualification.yml --ref REVIEWED_REF \
   -f confirmation=disposable-vm-only -f mode=campaign \
   -f go-version=stable -f group=smoke
 ```
+
+The `groups` campaign admits concurrent single calls in deterministic order
+and witnesses their joint publication as one complete batch. It covers
+overlapping Put keys, strict Deletes and segment rotation on both indexes.
+The witness records acknowledgment after every caller succeeds. A process
+exit at a matching phase exercises recovery without simulating a power cut.
 
 The manual qualification selector also permits `1.26.x` to resolve that
 supported family's latest patch. This is **not** a PR/push CI matrix. Each

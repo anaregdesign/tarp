@@ -131,7 +131,7 @@ func TestRefreshIndexIncludesCleanerRelocationAtSameUserSequence(t *testing.T) {
 		t.Fatal(err)
 	}
 	db.writer.Lock()
-	_, _, err := db.store.Cleanup()
+	_, _, err := db.store.Cleanup(nil)
 	db.writer.Unlock()
 	if err != nil {
 		t.Fatal(err)

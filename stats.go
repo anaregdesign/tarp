@@ -32,6 +32,7 @@ type Stats struct {
 	MissingKeyLookups       uint64          // Cumulative absent-key lookups, counting each distinct key once per Get or BatchGet call.
 	BatchGetDuplicateInputs uint64          // Input positions beyond the first for each key in a captured BatchGet.
 	WriteCommits            uint64          // Nonempty foreground write calls published since Open.
+	WriteGroups             uint64          // Nonempty foreground groups published since Open.
 	WrittenRecords          uint64          // Put and Delete records published by those calls.
 }
 
@@ -52,6 +53,7 @@ func (db *DB) Stats() (s Stats) {
 	s.MissingKeyLookups = snapshot.MissingKeyLookups
 	s.BatchGetDuplicateInputs = snapshot.BatchGetDuplicateInputs
 	s.WriteCommits = snapshot.WriteCommits
+	s.WriteGroups = snapshot.WriteGroups
 	s.WrittenRecords = snapshot.WrittenRecords
 	return s
 }

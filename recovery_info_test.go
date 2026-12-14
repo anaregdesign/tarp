@@ -12,7 +12,7 @@ import (
 func TestRecoveryInfoReportsPathAndRemainsImmutable(t *testing.T) {
 	ctx := t.Context()
 	dir := t.TempDir()
-	opts := tarp.Options{OpenValidation: tarp.Indexed}
+	opts := tarp.Options{}
 	db, err := tarp.Open(dir, opts)
 	if err != nil {
 		t.Fatal(err)
@@ -55,7 +55,7 @@ func TestRecoveryInfoReportsPathAndRemainsImmutable(t *testing.T) {
 		t.Fatalf("recovery report changed after checkpoint and Close: %+v, want %+v", after, info)
 	}
 
-	full, err := tarp.OpenTyped(dir, tarp.Options{}, tarp.BytesCodec{}, tarp.BytesCodec{})
+	full, err := tarp.OpenTyped(dir, tarp.Options{OpenValidation: tarp.Full}, tarp.BytesCodec{}, tarp.BytesCodec{})
 	if err != nil {
 		t.Fatal(err)
 	}

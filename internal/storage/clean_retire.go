@@ -73,7 +73,7 @@ func (s *Store) syncRetirements(point string) error {
 // writer gate and checks health. Pin release itself never performs file I/O.
 // Pinned bytes reflect the most recent completed sweep of known DATA files.
 func (s *Store) RetireCleaned() (unlinked, pinned int64, pending bool, result error) {
-	return s.retireKnown(16, autoRetirementVisits)
+	return s.retireKnown(16, autoRetirementVisits, nil)
 }
 
 // RetirementSweepPending reports unvisited DATA in the current automatic
@@ -84,14 +84,25 @@ func (s *Store) RetirementSweepPending() bool {
 
 // RetireAfterCheckpoint visits the complete set of known retirements once and
 // syncs successful unlinks together, as manual directory cleanup does.
-func (s *Store) RetireAfterCheckpoint() (unlinked, pinned int64, err error) {
+func (s *Store) RetireAfterCheckpoint(yield func() error) (unlinked, pinned int64, err error) {
 	s.retiredData.remaining = 0
-	unlinked, pinned, _, err = s.retireKnown(math.MaxInt, math.MaxInt)
+	unlinked, pinned, _, err = s.retireKnown(math.MaxInt, math.MaxInt, yield)
 	return unlinked, pinned, err
 }
 
-func (s *Store) retireKnown(remaining, visits int) (unlinked, pinned int64, pending bool, result error) {
+func (s *Store) retireKnown(remaining, visits int, yield func() error) (unlinked, pinned int64, pending bool, result error) {
 	manual := visits == math.MaxInt
+	// Only a checkpoint can yield here. It owns the cleaner slot for the
+	// sweep. Foreground appends never resurrect a retired object.
+	observedFiles := 0
+	pause := func() error {
+		observedFiles++
+		if yield != nil && observedFiles > 16 {
+			observedFiles = 1
+			return yield()
+		}
+		return nil
+	}
 	remove := func(path string) (removed bool, err error) {
 		st, err := os.Lstat(path)
 		if errors.Is(err, os.ErrNotExist) {
@@ -131,6 +142,10 @@ func (s *Store) retireKnown(remaining, visits int) (unlinked, pinned int64, pend
 	}
 	for observed := 0; work.remaining > 0 && observed < visits; observed++ {
 		if !manual && (remaining == 0 || result != nil) {
+			break
+		}
+		if err := pause(); err != nil {
+			result = errors.Join(result, err)
 			break
 		}
 		item := work.ids.Front()
@@ -185,6 +200,10 @@ func (s *Store) retireKnown(remaining, visits int) (unlinked, pinned int64, pend
 		if remaining == 0 || result != nil || metadataVisits == 0 {
 			break
 		}
+		if err := pause(); err != nil {
+			result = err
+			break
+		}
 		metadataVisits--
 		if slices.Contains(s.catalogChain, id) {
 			result = fmt.Errorf("%w: selected catalog scheduled for retirement", ErrCorrupt)
@@ -199,6 +218,10 @@ func (s *Store) retireKnown(remaining, visits int) (unlinked, pinned int64, pend
 	}
 	for id := range s.retiredIndexes {
 		if remaining == 0 || result != nil || metadataVisits == 0 {
+			break
+		}
+		if err := pause(); err != nil {
+			result = err
 			break
 		}
 		metadataVisits--

@@ -1117,7 +1117,7 @@ func TestIndexedReopenReplaysWritesMadeWithUnavailableSealedData(t *testing.T) {
 	if err := db.Close(); !errors.Is(err, tarp.ErrDataUnavailable) || errors.Is(err, tarp.ErrUnhealthy) {
 		t.Fatalf("close with selected damage: %v", err)
 	}
-	if strict, err := tarp.OpenExisting(ctx, dir, tarp.Options{}); strict != nil || !errors.Is(err, tarp.ErrCorrupt) {
+	if strict, err := tarp.OpenExisting(ctx, dir, tarp.Options{OpenValidation: tarp.Full}); strict != nil || !errors.Is(err, tarp.ErrCorrupt) {
 		t.Fatalf("full recovery accepted damaged DATA: %v", err)
 	}
 	checkTail := func(db *tarp.DB) {
@@ -1214,6 +1214,7 @@ func TestCompactPreservesUnavailableKeysThroughReopenAndReplacement(t *testing.T
 	if err := db.Close(); !errors.Is(err, tarp.ErrDataUnavailable) {
 		t.Fatalf("close with selected damage: %v", err)
 	}
+	opts.OpenValidation = tarp.Full
 	if full, err := tarp.OpenExisting(ctx, dir, opts); full != nil || !errors.Is(err, tarp.ErrCorrupt) {
 		t.Fatalf("full reopen with selected damage: %v", err)
 	}

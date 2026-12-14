@@ -326,7 +326,13 @@ func smallSegmentRepackAt(entries []format.CatalogEntry, target int64, blocked m
 	return group, groupBytes
 }
 
-// The automatic recovery checkpoint owns the same slot as manual Compact.
+// Incremental cleaning cannot drop tombstones. Amortize the complete DATA
+// checkpoint over a minimum amount of churn and the size of the live set.
+func tombstoneCheckpointDue(live, tombstones uint64) bool {
+	return tombstones >= max(16<<20, live/4)
+}
+
+// An automatic checkpoint owns the same slot as manual Compact.
 // A manual request can cancel private work. Once CURRENT has been installed
 // relocation and cleanup still finish before the slot changes hands.
 func (db *DB) cancelAutoRecovery() {
@@ -338,7 +344,7 @@ func (db *DB) cancelAutoRecovery() {
 	}
 }
 
-func (db *DB) recoverDamaged(ctx context.Context) error {
+func (db *DB) autoCheckpoint(ctx context.Context, mode checkpointMode) error {
 	w := &db.cleaner
 	ctx, cancel := context.WithCancel(ctx)
 	w.mu.Lock()
@@ -353,7 +359,7 @@ func (db *DB) recoverDamaged(ctx context.Context) error {
 		w.recoverCancel = nil
 		w.mu.Unlock()
 	}()
-	result, err := db.compactCheckpoint(ctx, sourceRecovery)
+	result, err := db.compactCheckpoint(ctx, mode)
 	w.mu.Lock()
 	w.status.UnlinkedBytes += min(uint64(result.UnlinkedBytes), math.MaxUint64-w.status.UnlinkedBytes)
 	w.status.PinnedRetiredDataBytes = result.PinnedRetiredDataBytes
@@ -431,6 +437,9 @@ func (db *DB) cleanPass(ctx context.Context) (again, retry bool) {
 	if removed != 0 {
 		w.space.checked = time.Time{}
 	}
+	live := db.stats.LiveRecordBytes
+	collectDeletes := tombstoneCheckpointDue(live, db.stats.TombstoneBytes) &&
+		!db.store.HasUnavailableSource() && db.backup.Load() == nil
 	metadata := db.store.CatalogEditBytes()
 	if metadata < w.editBytes && w.candidates.ready {
 		// A base rollover can make previously rejected candidates affordable.
@@ -487,6 +496,27 @@ func (db *DB) cleanPass(ctx context.Context) (again, retry bool) {
 	if !inventoryReady {
 		return true, false
 	}
+	if collectDeletes && len(w.blocked) == 0 {
+		// Leave room for output and scratch. Allocation can still fail.
+		available, spaceErr := platform.AvailableBytes(db.store.Dir)
+		if spaceErr == nil && available >= spaceAdd(spaceAdd(live, live), 16<<20) {
+			db.writer.Lock()
+			for _, file := range files {
+				q.enqueue(file)
+			}
+			db.writer.Unlock()
+			err := db.autoCheckpoint(ctx, keyOrder)
+			if err == nil {
+				db.deferCleaning("", nil)
+				return true, false
+			}
+			if errors.Is(err, context.Canceled) || db.health() != nil {
+				return false, false
+			}
+			db.deferCleaning("tombstone checkpoint", err)
+			return false, true
+		}
+	}
 	var inputs []format.CatalogEntry
 	var staging uint64
 	if best.entry.HasPhysicalFile() {
@@ -518,7 +548,7 @@ func (db *DB) cleanPass(ctx context.Context) (again, retry bool) {
 			}
 		}
 		if eligible && w.recoverPending.Swap(false) {
-			err := db.recoverDamaged(ctx)
+			err := db.autoCheckpoint(ctx, sourceRecovery)
 			switch {
 			case err == nil:
 				db.deferCleaning("", nil)

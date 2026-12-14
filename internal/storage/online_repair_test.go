@@ -85,7 +85,7 @@ func TestReadRepairSharesPublicationAndHandlesLaterDamage(t *testing.T) {
 	if err != nil || len(names) != 1 {
 		t.Fatalf("repair staging: %v, %v", names, err)
 	}
-	if _, _, err := s.Cleanup(); err != nil {
+	if _, _, err := s.Cleanup(nil); err != nil {
 		t.Fatal(err)
 	}
 	ctx := &repairWaitContext{Context: t.Context(), waiting: make(chan struct{})}
