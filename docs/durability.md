@@ -118,7 +118,9 @@ Deletes. Writes to the same key across calls keep their individual sequences.
 When an earlier change is unconfirmed, a no-op or rejected request whose
 result depended on it reports NotApplied with the predecessor failure.
 
-For an ordinary group, perform the following steps.
+The [experimental Linux protocol](single-sync.md) requires both a dedicated
+build and explicit ordered-storage declaration. The portable path remains the
+default. For an ordinary group on this path, perform the following steps.
 
 1. Reject invalid or oversized input. The caller keeps the input stable through return.
 2. Under the writer gate, own the key and stage its index change at the intended DATA address. Append the record at that address.
