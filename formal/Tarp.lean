@@ -258,3 +258,244 @@ theorem retirement_continuation (oldest budget : Nat) (q : List Nat) :
   simp
 
 end Tarp
+
+/-!
+Tarp #233. The anchor selects one catalog and active DATA identity. The
+independent end selector on that inode is mandatory while this mode is active.
+An extent's expected bytes stand for their exact length and a sound digest.
+The executable model uses equality in place of collision resistance. Neither
+a valid CRC on the final record nor the file size is a publication witness.
+-/
+namespace Tarp.SingleSync
+
+abbrev Bytes := List Nat
+
+-- A pre-commit torn append and a post-acknowledgment truncation can be the
+-- same observable file. A rule required to discard the first must also discard
+-- the second if the only witness is the byte stream itself.
+theorem ambiguous_tail (old suffix : Bytes) (n : Nat) (partialTail : n < suffix.length) :
+    ¬ ∃ choose : Bytes → Option Bytes,
+        choose (old ++ suffix.take n) = some old ∧
+        (choose ((old ++ suffix).take (old.length + n)) = none ∨
+         choose ((old ++ suffix).take (old.length + n)) = some (old ++ suffix)) := by
+  rintro ⟨choose, drop, reject⟩
+  rw [List.take_append, List.take_of_length_le (by omega)] at reject
+  simp [drop] at reject
+  simp [reject] at partialTail
+
+structure Boundary where
+  root : Nat  -- database, active ID, MANIFEST ID and MANIFEST digest
+  generation : Nat
+  sequence : Nat
+  size : Nat
+  deriving DecidableEq
+
+-- Equal only at activation. Every later group has at least one record.
+def fits (a h : Boundary) : Prop :=
+  a = h ∨ (a.root = h.root ∧ a.generation < h.generation ∧
+    a.sequence < h.sequence ∧ a.size < h.size)
+
+instance (a h : Boundary) : Decidable (fits a h) := by unfold fits; infer_instance
+
+theorem fits_trans {a h k : Boundary} (base : fits a h) (step : fits h k) :
+    fits a k := by
+  rcases base with rfl | ⟨same, g, s, n⟩
+  · exact step
+  rcases step with rfl | ⟨same', g', s', n'⟩
+  · exact Or.inr ⟨same, g, s, n⟩
+  exact Or.inr ⟨same.trans same', Nat.lt_trans g g', Nat.lt_trans s s', Nat.lt_trans n n'⟩
+
+structure Extent where
+  boundary : Boundary
+  expected : Bytes
+  deriving DecidableEq
+
+structure Disk where
+  selector : Option Extent  -- none covers absent or damaged metadata
+  data : Bytes
+
+def inspect (anchor : Boundary) (disk : Disk) : Option Extent :=
+  match disk.selector with
+  | none => none
+  | some h =>
+    if fits anchor h.boundary ∧ h.boundary.size = h.expected.length ∧
+        disk.data.take h.boundary.size = h.expected then
+      some h
+    else none
+
+theorem checked {a : Boundary} {d : Disk} {h : Extent} :
+    inspect a d = some h ↔ d.selector = some h ∧ fits a h.boundary ∧
+      h.boundary.size = h.expected.length ∧ d.data.take h.boundary.size = h.expected := by
+  obtain ⟨sel, bytes⟩ := d
+  cases sel with
+  | none => simp [inspect]
+  | some e =>
+    simp only [inspect, Option.some.injEq]
+    split
+    · next ok =>
+        simp only [Option.some.injEq]
+        constructor
+        · rintro rfl
+          exact ⟨rfl, ok⟩
+        · exact And.left
+    · next bad =>
+        constructor
+        · intro impossible
+          contradiction
+        · rintro ⟨rfl, ok⟩
+          contradiction
+
+theorem selected_damage (a : Boundary) (h : Extent) (bytes : Bytes)
+    (bad : bytes.take h.boundary.size ≠ h.expected) :
+    inspect a ⟨some h, bytes⟩ = none := by
+  simp [inspect, bad]
+
+theorem invalid_selector (a : Boundary) (bytes : Bytes) :
+    inspect a ⟨none, bytes⟩ = none := rfl
+
+theorem trim_only_after_validation {a : Boundary} {d : Disk} {h : Extent}
+    (ok : inspect a d = some h) (tail : Bytes) :
+    inspect a ⟨d.selector, d.data.take h.boundary.size ++ tail⟩ = some h := by
+  obtain ⟨sel, fit, len, data⟩ := checked.mp ok
+  apply checked.mpr
+  exact ⟨sel, fit, len, by rw [data, len]; simp⟩
+
+-- Honest sync protects the complete selected prefix, and a later attempted
+-- replacement cannot resurrect earlier metadata. No atomicity of a DATA
+-- transfer or of an interrupted selector update is used for safety.
+inductive Stage where
+  | appending | selecting | synced | visible
+  deriving DecidableEq
+
+def outcome : Stage → Result
+  | .appending => .notApplied
+  | .selecting => .unknown
+  | .synced | .visible => .committed
+
+def possible (old fresh : Extent) (s : Stage) (selector : Option Extent) : Prop :=
+  match s with
+  | .appending => selector = some old ∨ selector = none
+  | .selecting => selector = some old ∨ selector = some fresh ∨ selector = none
+  | .synced | .visible => selector = some fresh ∨ selector = none
+
+theorem whole_group {a : Boundary} {old fresh h : Extent} {d : Disk} {s : Stage}
+    (allowed : possible old fresh s d.selector) (opened : inspect a d = some h) :
+    (h = old ∨ h = fresh) ∧ (outcome s = .committed → h = fresh) ∧
+      (outcome s = .notApplied → h = old) := by
+  rw [(checked.mp opened).1] at allowed
+  cases s <;> simp_all [possible, outcome]
+
+-- After a successful earlier group its bytes remain a prefix of every
+-- accepted recovery, even during an unrelated interrupted publication.
+theorem preserves_prefix {a : Boundary} {old fresh h : Extent} {d : Disk} {s : Stage}
+    (extendsOld : old.expected.IsPrefix fresh.expected)
+    (allowed : possible old fresh s d.selector) (opened : inspect a d = some h) :
+    old.expected.IsPrefix h.expected := by
+  rcases (whole_group allowed opened).1 with rfl | rfl
+  · exact List.prefix_refl _
+  · exact extendsOld
+
+-- The stronger ordering requirement for uninterrupted service after a cut:
+-- a valid persisted choice implies its matching DATA has arrived in full.
+def complete (a : Boundary) (h : Extent) (bytes : Bytes) : Prop :=
+  fits a h.boundary ∧ h.boundary.size = h.expected.length ∧ h.expected.IsPrefix bytes
+
+theorem open_complete {a : Boundary} {h : Extent} {bytes : Bytes}
+    (ordered : complete a h bytes) : inspect a ⟨some h, bytes⟩ = some h := by
+  obtain ⟨fit, len, tail, rfl⟩ := ordered
+  exact checked.mpr ⟨rfl, fit, len, by simp [len]⟩
+
+-- Counterexample to unconditional automatic restart. The new selector alone
+-- can reach storage first. Returning the valid anchor would also lose an
+-- acknowledged group in a second execution with subsequent DATA loss.
+theorem ahead_fails_closed (a : Boundary) (old fresh : Extent)
+    (grows : old.expected.length < fresh.expected.length) :
+    inspect a ⟨some fresh, old.expected⟩ = none := by
+  apply selected_damage
+  intro eq
+  have len := congrArg List.length eq
+  rw [List.length_take] at len
+  omega
+
+-- A snapshot pinned at the prior end reads precisely that prefix, regardless
+-- of how much of a later append has reached memory or storage.
+theorem pin_unchanged (pinned later pending : Bytes) :
+    ((pinned ++ later) ++ pending).take pinned.length = pinned := by
+  simp [List.append_assoc]
+
+-- Reuse the writer gate and publication code, with no dataSynced phase
+-- between the selector attempt and its confirming file sync.
+def gateStage : Stage → Phase
+  | .appending => .staging
+  | .selecting => .selecting
+  | .synced => .durable
+  | .visible => .visible
+
+theorem failed_attempt_fences (db : Publisher) (g next : History) (s t : Stage)
+    (failed : s ≠ .visible) :
+    let stopped := (finish db g (gateStage s)).1
+    finish stopped next (gateStage t) = (stopped, false) := by
+  obtain ⟨old, healthy⟩ := db
+  cases healthy <;> cases s <;> simp_all [finish, gateStage]
+
+theorem acknowledged_group (db : Publisher) (g : History) (state : State)
+    {a : Boundary} {old fresh h : Extent} {d : Disk} {s : Stage}
+    (success : (finish db g (gateStage s)).2 = true)
+    (allowed : possible old fresh s d.selector) (opened : inspect a d = some h) :
+    h = fresh ∧
+    replay state (finish db g (gateStage s)).1.stable =
+      apply (replay state db.stable) (elide (replay state db.stable) g.flatten) := by
+  have committed : outcome s = .committed := by
+    obtain ⟨before, healthy⟩ := db
+    cases healthy <;> cases s <;> simp_all [finish, gateStage, outcome]
+  have r := ack_durable db g _ false success
+  exact ⟨(whole_group allowed opened).2.1 committed,
+    by rw [r.1, r.2, replay_append, elided_group_serial]⟩
+
+
+-- The marker itself chooses the validation algorithm. Publishing a new
+-- catalog returns to the ordinary protocol. A failure to access a required
+-- selector cannot be handled as a portable open of the marker's lower bound.
+inductive Mode where
+  | portable | anchored
+  deriving DecidableEq
+
+def resolveMarker (mode : Mode) (eligible : Bool) (anchor : Extent) (d : Disk) :
+    Option Extent :=
+  match mode with
+  | .portable => inspect anchor.boundary ⟨some anchor, d.data⟩
+  | .anchored => if eligible then inspect anchor.boundary d else none
+
+theorem no_fallback (a : Extent) (d : Disk) (enabled : Bool)
+    (blocked : enabled = false ∨ inspect a.boundary d = none) :
+    resolveMarker .anchored enabled a d = none := by
+  rcases blocked with rfl | invalid <;> simp [resolveMarker, *]
+
+-- During activation the candidate bytes are synced before the directory
+-- rename. Either persistent name can therefore be opened after a cut.
+theorem activation_cut (old fresh : Extent) (tail : Bytes) (mode : Mode)
+    (previous : old.expected.IsPrefix fresh.expected)
+    (size : old.boundary.size = old.expected.length)
+    (newSize : fresh.boundary.size = fresh.expected.length) :
+    let disk : Disk := ⟨some fresh, fresh.expected ++ tail⟩
+    resolveMarker mode true (if mode = .portable then old else fresh) disk =
+      some (if mode = .portable then old else fresh) := by
+  cases mode with
+  | portable =>
+    exact open_complete ⟨Or.inl rfl, size, previous.trans (List.prefix_append _ _)⟩
+  | anchored =>
+    exact open_complete ⟨Or.inl rfl, newSize, List.prefix_append _ _⟩
+
+-- Model only ordinary publications which reach all required barriers.
+-- Each has one file sync and, unless already anchored, one directory sync.
+-- The selector contains a 128-byte frontier, a SHA-256 digest and CRC32C.
+def charge (enabled : Bool) (mode : Mode) : Nat × Nat :=
+  if enabled then (if mode = .anchored then 1 else 2, 128 + 32 + 4)
+  else (2, 0)
+
+theorem bounded_metadata (enabled : Bool) (mode : Mode) :
+    (charge enabled mode).2 ≤ 164 ∧
+    ((charge enabled mode).1 = 1 ↔ enabled = true ∧ mode = .anchored) := by
+  cases enabled <;> cases mode <;> decide
+
+end Tarp.SingleSync

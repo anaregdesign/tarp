@@ -35,7 +35,9 @@ the in-memory index visible only after stable publication. A single sync
 per group is a target conditional on a proven storage primitive and
 power-cut qualification that distinguish an incomplete write from corruption
 of an acknowledged group. No currently supported stack establishes this.
-A checksum failure alone never justifies shortening a selected prefix.
+The [experimental Linux path](single-sync.md) requires an explicit storage
+ordering declaration and remains unqualified. A checksum failure alone never
+justifies shortening a selected prefix.
 
 | Last completed boundary | Allowed on recovery | Error outcome for participating mutations |
 | --- | --- | --- |

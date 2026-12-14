@@ -360,3 +360,24 @@ checkpoints. A valid selected INDEX chain retains its ancestor files through
 publication and cleanup. New private pages use IDs above the highest immutable
 page ID. An open immutable file stays readable through its descriptor after a
 newer checkpoint retires its name.
+
+## Active end selector
+
+The [single-sync protocol](single-sync.md) uses a distinct live CURRENT marker
+signature `TARPSYNC` in place of `TARPHEAD`, covered by the same CRC32C.
+All other fields and the canonical Base32 encoding are unchanged. Its
+generation, end offset and sequence are simultaneous lower bounds. Its UUID,
+active ID, MANIFEST ID and MANIFEST digest must match the selected frontier.
+
+The required extended attribute `user.tarp.frontier` on that active DATA
+inode contains exactly 164 bytes. It has no authority under an ordinary
+marker or for sealed DATA. It is absent from the backup format.
+
+| Offset | Bytes | Field |
+| ---: | ---: | --- |
+| 0 | 128 | Complete ordinary `TARPHEAD` frontier including its CRC32C |
+| 128 | 32 | SHA-256 of DATA from byte zero through the selected exclusive end |
+| 160 | 4 | CRC32C of bytes [0,160) |
+
+Reject any mismatch. The selected generation, sequence and end offset all
+equal their anchor at activation. Every later group advances all three.

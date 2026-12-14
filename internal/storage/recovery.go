@@ -13,10 +13,12 @@ import (
 	"github.com/anaregdesign/tarp/internal/format"
 	"github.com/anaregdesign/tarp/internal/index"
 	"github.com/anaregdesign/tarp/internal/index/memory"
+	"github.com/anaregdesign/tarp/internal/platform"
 )
 
 type Image struct {
 	Current      format.Frontier
+	selection    *activeSelection
 	Catalog      format.Catalog
 	catalogChain []uint64
 	catalogBytes uint64
@@ -47,10 +49,14 @@ func Validate(ctx context.Context, dir string) (*Image, error) {
 
 // readImage decodes the exact frontier and catalog before any index is built.
 func readImage(ctx context.Context, dir string) (*Image, error) {
-	return readImageWith(ctx, dir, readCurrent)
+	return readLiveImage(ctx, dir, platform.OrderedSelector())
 }
 
-func readImageWith(ctx context.Context, dir string, read func(string) ([]byte, error)) (*Image, error) {
+func readLiveImage(ctx context.Context, dir string, enabled bool) (*Image, error) {
+	return readImageWith(ctx, dir, readCurrent, enabled)
+}
+
+func readImageWith(ctx context.Context, dir string, read func(string) ([]byte, error), enabled bool) (*Image, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -58,7 +64,7 @@ func readImageWith(ctx context.Context, dir string, read func(string) ([]byte, e
 	if err != nil {
 		return nil, requiredFileError("CURRENT", err)
 	}
-	current, err := format.DecodeFrontier(b)
+	current, selection, err := resolveMarker(dir, b, enabled)
 	if err != nil {
 		return nil, fmt.Errorf("CURRENT: %w", err)
 	}
@@ -71,7 +77,7 @@ func readImageWith(ctx context.Context, dir string, read func(string) ([]byte, e
 	if err != nil {
 		return nil, fmt.Errorf("%s and CURRENT: %w", manifestName, err)
 	}
-	image := &Image{Current: current, Catalog: catalog, catalogBytes: catalogBytes, catalogChain: chain, Segments: make(map[uint64]*DataSegment)}
+	image := &Image{Current: current, selection: selection, Catalog: catalog, catalogBytes: catalogBytes, catalogChain: chain, Segments: make(map[uint64]*DataSegment)}
 	for _, entry := range append(append([]format.CatalogEntry(nil), catalog.Entries...), active) {
 		if entry.HasPhysicalFile() {
 			image.Segments[entry.ID] = &DataSegment{ID: entry.ID, Kind: entry.Kind, Path: filepath.Join(dir, DataName(current.UUID, entry.ID))}
@@ -143,6 +149,10 @@ func (image *Image) scanEntries(ctx context.Context, entries []format.CatalogEnt
 			visitErr = visit(segment, off, r, key)
 			return visitErr
 		}, activeDigest)
+		if err == nil && activeDigest != nil && image.selection != nil &&
+			[sha256.Size]byte(activeDigest.Sum(nil)) != image.selection.digest {
+			err = fmt.Errorf("%w: selected active DATA digest", ErrCorrupt)
+		}
 		if image.liveCapture && err != nil && visitErr == nil {
 			err = selectedReadFailure(entry.ID, err)
 		}

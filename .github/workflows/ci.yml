@@ -55,6 +55,8 @@ jobs:
         run: go test -count=1 -timeout=5m ./...
       - name: Race test
         run: go test -race -count=1 -timeout=5m ./...
+      - name: Test experimental single-sync publication
+        run: go test -tags tarpsinglesync -race -count=1 -timeout=5m -run '^TestSingleSync' ./internal/storage ./internal/engine
       - name: Test Compact comparison drivers
         run: |
           bash benchmark/scripts/compact-compare-overlay.sh "$GITHUB_WORKSPACE"
