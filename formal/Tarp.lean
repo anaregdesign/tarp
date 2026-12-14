@@ -190,4 +190,71 @@ theorem reclaim_progress (oldest budget x : Nat) (q : List Nat)
     (reclaim oldest (budget+1) (x :: q)).length > 0 := by
   simp [reclaim, eligible]
 
+-- Compute the physical log lazily in serial order. A missing Delete can be
+-- elided even if its key was present before this group began.
+def elide (s : State) : Batch → Batch
+  | [] => []
+  | c :: rest =>
+    if c.value = none ∧ s c.key = none then elide s rest
+    else c :: elide (step s c) rest
+
+theorem elision_exact (s : State) (batch : Batch) :
+    apply s (elide s batch) = apply s batch := by
+  induction batch generalizing s with
+  | nil => rfl
+  | cons c rest ih =>
+    rw [elide]
+    change _ = apply (step s c) rest
+    split
+    · next missing =>
+        obtain ⟨key, v⟩ := c
+        simp at missing
+        rw [missing.1, missingDelete s key missing.2, ih]
+    · exact ih (step s c)
+
+theorem elided_group_serial (s : State) (g : History) :
+    apply s (elide s g.flatten) = replay s g := by
+  rw [elision_exact, group_serial]
+
+-- A strict batch rejects atomically on any absent required key. The following
+-- caller sees only the effects of the earlier successful requests.
+structure Request where
+  requireLive : List Nat
+  batch : Batch
+
+def accept (s : State) (r : Request) : Batch :=
+  if r.requireLive.all (fun k => (s k).isSome) then r.batch else []
+
+theorem strict_reject (s : State) (r : Request) (k : Nat)
+    (required : k ∈ r.requireLive) (absent : s k = none) :
+    accept s r = [] := by
+  rw [accept]
+  split
+  · next h =>
+      have live := List.all_eq_true.mp h k required
+      simp [absent] at live
+  · rfl
+
+def resolve (s : State) : List Request → History
+  | [] => []
+  | r :: rs =>
+    let b := accept s r
+    b :: resolve (apply s b) rs
+
+theorem reject_no_effect (s : State) (r : Request) (rest : List Request)
+    (k : Nat) (required : k ∈ r.requireLive) (absent : s k = none) :
+    replay s (resolve s (r :: rest)) = replay s (resolve s rest) := by
+  rw [resolve, strict_reject s r k required absent]
+  rfl
+
+-- Reclamation can pause at every slice boundary without skipping a page.
+theorem retirement_continuation (oldest budget : Nat) (q : List Nat) :
+    let done := reclaim oldest budget q
+    done ++ q.drop done.length = q := by
+  have initial : (reclaim oldest budget q).IsPrefix q :=
+    (List.takeWhile_prefix _).trans (List.take_prefix _ _)
+  generalize reclaim oldest budget q = result at *
+  obtain ⟨rest, rfl⟩ := initial
+  simp
+
 end Tarp
