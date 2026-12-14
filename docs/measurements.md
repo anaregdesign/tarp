@@ -8,9 +8,13 @@ segment target, cache and record limits, worker status and revision for any new 
 Development measurements do not qualify a production filesystem or prove
 physical storage reads.
 
-Benchmarks, smoke measurement profiles, and the VM measurement workflow run only
-on a separate explicit user request. Ordinary functional and race tests provide
-the routine PR checks.
+Benchmarks have standing authorization. Run a relevant benchmark or a full
+campaign without waiting for a separate request. This includes smoke profiles,
+the local Linux/Docker setup and checks required for measurement, and the
+disposable VM measurement workflow. Use isolated storage, keep raw output
+outside the source tree and record the command and workload. Follow the
+[qualification procedure](qualification.md) for power cuts and disk exhaustion.
+Ordinary functional and race tests remain the routine PR checks.
 
 ## Storage scale and sustained maintenance
 
@@ -57,7 +61,11 @@ the then-default Memory backend with v0.8.0. The [disposable VM profiles](benchm
 record results for 64 B, 1 KiB and 4 KiB values. For index checkpoint Open
 measurements, `read_bytes_by_region` separates segment headers
 (`*_segment_header`), full encoded records including their headers
-(`*_encoded_records`), and bytes read from the INDEX file (`index_checkpoint_file`).
+(`*_encoded_records`), and bytes read from the INDEX file (`index_checkpoint_file`). Record the
+reported recovery path and reason. In the multi-page fixture an Indexed hit
+reads a strict subset of the INDEX, while Full reads the complete INDEX.
+Stop collecting Open reads before the independent logical digest check.
+All paths must reproduce the entire state.
 
 At `c495e44`, a hosted Linux/ext4 run on 131,072 keys measured a median
 round p99 of 0.428 ms for cold Get and 2.077 ms for Put during manual Compact,
@@ -412,7 +420,7 @@ go test -run '^TestMeasurementProfiles$' -count=1 -timeout 8m -v ./benchmark
 
 Run on an otherwise quiet recorded system, and retain the output and command
 log. The native development matrix is not a qualified production benchmark.
-Use macOS for local checks. The disposable Linux guest is a separate, explicitly requested profile.
+Use macOS for local checks. Report the disposable Linux guest profile separately.
 
 The standard-library test driver uses 64 B, 1 KiB, and 4 KiB fixed-pattern values,
 16-byte binary-safe hex-text keys, 128 live seed keys, seed 42, five repetitions,
