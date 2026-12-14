@@ -362,12 +362,14 @@ func TestCompactCanFinishCleanupAfterWorkerSyncFailure(t *testing.T) {
 		}
 		return nil
 	}}
-	engineHooks := &Hooks{CleanerStart: make(chan struct{})}
-	db := newTestDBWithHooks(t, testOptions(), fs, engineHooks)
+	// A parity builder can pin the sealed source through manual cleanup,
+	// leaving DATA and PARITY for the worker. Isolate the pending sync.
+	db := newTestDBWithHooks(t, testOptions(), fs, parkedMaintenance())
 	mustPut(t, db, "k", "acknowledged")
 	first, err := db.Compact(t.Context())
 	var op *OpError
-	if !errors.As(err, &op) || op.Outcome != Committed || !errors.Is(err, syscall.EIO) || first.UnlinkedBytes == 0 {
+	if !errors.As(err, &op) || op.Outcome != Committed || !errors.Is(err, syscall.EIO) ||
+		first.UnlinkedBytes == 0 || first.PinnedRetiredDataBytes != 0 {
 		t.Fatalf("checkpoint cleanup: result %+v, error %v", first, err)
 	}
 	// Drive one worker pass while its background goroutine is paused.
