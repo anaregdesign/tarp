@@ -115,6 +115,7 @@ is separate. Benchmarks establish performance independently of proofs.
 For [#235](https://github.com/anaregdesign/tarp/issues/235), the first
 `*OpError` returned by `errors.As` describes the caller's own publication.
 The DB's health and any error on a predecessor are separate observations.
+See the [FIFO group terminology](terminology.md#fifo-group-results).
 
 | Resolved call | Publication succeeds | Publication fails before rename | Rename outcome is uncertain |
 | --- | --- | --- | --- |
