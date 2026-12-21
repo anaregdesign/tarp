@@ -499,3 +499,112 @@ theorem bounded_metadata (enabled : Bool) (mode : Mode) :
   cases enabled <;> cases mode <;> decide
 
 end Tarp.SingleSync
+
+/-!
+#235. Per-caller results after FIFO resolution on the portable path.
+Inputs have passed shape and size validation. Strict and mixed Delete keys
+are distinct within a call. The touched set contains only staged records,
+even if a later call restores a key to its original value.
+-/
+namespace Tarp.Group
+
+inductive Call where
+  | puts (keys : List Nat)
+  | strict (keys : List Nat)
+  | mixed (records : Batch)
+
+structure Pending where
+  records : Batch
+  dependent : Bool
+  missing : Option Nat
+
+def deletes (keys : List Nat) : Request :=
+  ⟨keys, keys.map fun k => ⟨k, none⟩⟩
+
+def prepare (s : State) (touched : List Nat) : Call → Pending
+  | .puts keys => ⟨keys.map (fun k => ⟨k, some 1⟩), false, none⟩
+  | .strict keys =>
+    let live := fun k => (s k).isSome
+    let n := (keys.takeWhile live).length
+    -- Stop consulting membership at and including the first missing key.
+    ⟨accept s (deletes keys), (keys.take (n+1)).any touched.contains,
+      if keys.all live then none else some n⟩
+  | .mixed records =>
+    ⟨elide s records, records.any (fun r => r.value.isNone && touched.contains r.key), none⟩
+
+def plan (s : State) (touched : List Nat) : List Call → List Pending
+  | [] => []
+  | c :: cs =>
+    let r := prepare s touched c
+    r :: plan (apply s r.records) (r.records.map Change.key ++ touched) cs
+
+theorem one_result_per_call (s : State) (touched : List Nat) (cs : List Call) :
+    (plan s touched cs).length = cs.length := by
+  induction cs generalizing s touched with
+  | nil => rfl
+  | cons _ _ ih => simp [plan, ih]
+
+theorem strict_failure_atomic (s : State) (touched ks : List Nat) (k : Nat)
+    (required : k ∈ ks) (absent : s k = none) (rest : List Call) :
+    (prepare s touched (.strict ks)).records = [] ∧
+    (plan s touched (.strict ks :: rest)).tail = plan s touched rest := by
+  have h : (prepare s touched (.strict ks)).records = [] :=
+    strict_reject s (deletes ks) k required absent
+  exact ⟨h, by simp [plan, h, apply]⟩
+
+theorem mixed_effect (s : State) (touched : List Nat) (records : Batch) :
+    apply s (prepare s touched (.mixed records)).records = apply s records :=
+  elision_exact s records
+
+inductive Reply where
+  | success
+  | missing (index : Nat)
+  | failure (own : Result) (predecessor : Option Result)
+  deriving DecidableEq
+
+def report (p : Phase) (r : Pending) : Reply :=
+  if p = .visible ∨ (r.records.isEmpty ∧ !r.dependent) then
+    match r.missing with
+    | none => .success
+    | some i => .missing i
+  else if r.records.isEmpty then .failure .notApplied (some (outcome p))
+  else .failure (outcome p) none
+
+def reconcileOwn : Reply → Bool
+  | .failure .unknown _ => true
+  | _ => false
+
+def matchesUncertain : Reply → Bool
+  | .failure outer inner => decide (outer = .unknown ∨ inner = some .unknown)
+  | _ => false
+
+theorem independent_result (p : Phase) (miss : Option Nat) :
+    report p ⟨[], false, miss⟩ = report .visible ⟨[], false, miss⟩ := by
+  simp [report]
+
+theorem dependent_failure (p : Phase) (failed : p ≠ .visible) (miss : Option Nat) :
+    report p ⟨[], true, miss⟩ = .failure .notApplied (some (outcome p)) := by
+  simp [report, failed]
+
+theorem reconcile_iff_participant (p : Phase) (r : Pending) :
+    reconcileOwn (report p r) = true ↔ r.records ≠ [] ∧ outcome p = .unknown := by
+  obtain ⟨records, dep, miss⟩ := r
+  cases p <;> cases records <;> cases dep <;> cases miss <;>
+    simp [report, reconcileOwn, outcome]
+
+theorem dependent_selection (miss : Option Nat) (old group : History) :
+    let r := report .selecting ⟨[], true, miss⟩
+    matchesUncertain r = true ∧ reconcileOwn r = false ∧
+      recover old group .selecting false = old ∧
+      recover old group .selecting true = old ++ group :=
+  ⟨rfl, rfl, rfl, rfl⟩
+
+-- The last strict and mixed calls both consult an earlier staged tombstone.
+example : (plan (fun _ => none) []
+    [.puts [1], .strict [3,1], .strict [1,3], .strict [1], .strict [1],
+     .mixed [⟨1,none⟩]]).map (report .selecting) =
+    [.failure .unknown none, .missing 0, .failure .notApplied (some .unknown),
+     .failure .unknown none, .failure .notApplied (some .unknown),
+     .failure .notApplied (some .unknown)] := by decide
+
+end Tarp.Group

@@ -109,3 +109,41 @@ keys, fixed-key overwrite and create/delete churn over at least six collection
 cycles. Report generated traffic, resource limits, residual debt and failures.
 The [20–50 TB campaign](https://github.com/anaregdesign/tarp/issues/195)
 is separate. Benchmarks establish performance independently of proofs.
+
+## Individual results in a failed group
+
+For [#235](https://github.com/anaregdesign/tarp/issues/235), the first
+`*OpError` returned by `errors.As` describes the caller's own publication.
+The DB's health and any error on a predecessor are separate observations.
+
+| Resolved call | Publication succeeds | Publication fails before rename | Rename outcome is uncertain |
+| --- | --- | --- | --- |
+| Contributes records | Success | NotApplied | Unknown |
+| Independent strict rejection or mixed no-op | Missing key or success | Same | Same |
+| Rejection or no-op that consulted staged membership | Missing key or success | NotApplied wrapping NotApplied | NotApplied wrapping Unknown |
+
+For example, queue Put(a), BatchPut(b), Delete(absent), Delete(a), Delete(a).
+The third call fails independently. The fifth observes the staged deletion
+by the fourth call. If the marker rename fails, the fifth receives
+`NotApplied` at `group-predecessor`. Its cause matches
+`ErrCommitUncertain` because the earlier writes may have published.
+Reopen the stopped DB and reconcile the participating writes. The fifth
+call made no change. Re-evaluate membership after recovery before deciding
+whether that operation is still wanted.
+
+The [executable model](../formal/Tarp.lean) tracks only membership checks
+through the first missing strict key. A rejected batch contributes neither
+records nor staged membership (`Tarp.Group.strict_failure_atomic`).
+`Tarp.Group.reconcile_iff_participant` characterizes which calls need their
+own writes reconciled. `Tarp.Group.dependent_selection` permits either
+complete recovered frontier despite the caller's definitive outer result.
+
+From the repository root, run `(cd formal && lake build)` followed by
+`sh formal/verify-differential.sh`. CI compares 33 histories, combining
+three deterministic FIFO groups with ten injected I/O failures and one
+success per group. It checks each caller, the wrapped outcome, the injected
+cause, handle health and values after reopen. The model starts after input
+validation and normalization, with nonempty publishing groups and no size
+failure. The test uses ordered goroutines and ordinary portable publication
+on the local filesystem. It does not qualify physical power loss, arbitrary
+interleavings or the experimental single-sync protocol.

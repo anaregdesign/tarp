@@ -33,7 +33,9 @@ var (
 	ErrNoSpace = engine.ErrNoSpace
 	// ErrBusy reports a conflicting maintenance operation. Check OpError if present.
 	ErrBusy = engine.ErrBusy
-	// ErrCommitUncertain means publication has an unknown outcome. See OpError.
+	// ErrCommitUncertain matches an uncertain publication anywhere in the
+	// error chain, including a predecessor in a group. Use the first
+	// [OpError] returned by errors.As for the caller's own outcome.
 	ErrCommitUncertain = engine.ErrCommitUncertain
 )
 
