@@ -117,6 +117,10 @@ missing input index and contributes no changes. Mixed Apply skips absent
 Deletes. Writes to the same key across calls keep their individual sequences.
 When an earlier change is unconfirmed, a no-op or rejected request whose
 result depended on it reports NotApplied with the predecessor failure.
+Use the outer `OpError.Outcome` for the requested write. A wrapped
+`ErrCommitUncertain` can belong to the predecessor. See
+[individual results](bounded-durability.md#individual-results-in-a-failed-group)
+for the reconciliation and reopen rules.
 
 The [experimental Linux protocol](single-sync.md) requires both a dedicated
 build and explicit ordered-storage declaration. The portable path remains the
@@ -241,7 +245,8 @@ Use `errors.Is` for category/underlying causes and `errors.As` for `*OpError`,
 
 | Situation | Requested operation outcome | Instance |
 | --- | --- | --- |
-| Invalid/oversized input or missing delete | `NotApplied`; no file/value/cache-order change | Healthy |
+| Invalid or oversized input, or missing key on strict Delete | No change from this call | Does not itself stop the DB |
+| [Dependent result](terminology.md#fifo-group-results) without records when a group I/O failure stops the DB | `NotApplied` with the predecessor failure as cause | Fail-stop even when this call did not publish |
 | B+tree setup fails after `Open` publishes the first durable CURRENT | `Committed` for creation of the empty database | Fix the storage error and retry `OpenExisting` |
 | Source append/sync or frontier preparation before rename fails | `NotApplied` logically; unreachable bytes may remain | Fail-stop |
 | Frontier rename attempted or directory sync uncertain | `Unknown`, matching `ErrCommitUncertain` | Fail-stop |

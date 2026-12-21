@@ -91,3 +91,15 @@ jobs:
         run: |
           if grep -En '(^|[[:space:]])(sorry|admit|axiom)([[:space:]]|$)' Tarp.lean; then exit 1; fi
           lake build
+      - name: Set up Go for the implementation comparison
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: stable
+          check-latest: true
+          cache: false
+      - name: Compare FIFO call results and recovery with the Lean model
+        env:
+          GOTOOLCHAIN: local
+          GOWORK: off
+          GOPROXY: off
+        run: sh verify-differential.sh

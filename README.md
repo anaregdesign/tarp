@@ -513,7 +513,9 @@ reopen a database and `Restore` to restore a backup offline.
   marker and syncs its directory before publishing in memory. Use `errors.As` to inspect the operation, phase and
   outcome in `*OpError`. After an uncertain database write, close and reopen
   the DB and inspect its contents before deciding whether to retry.
-  `ErrUnhealthy` also requires close/reopen.
+  `ErrUnhealthy` also requires close/reopen. In a group, the first
+  `*OpError` identifies your own outcome. An uncertain [predecessor](docs/bounded-durability.md#individual-results-in-a-failed-group)
+  can also make `errors.Is(err, tarp.ErrCommitUncertain)` true.
 - Oversized single `Put` inputs return `ErrTooLarge` before changing files,
   values, or cache order. Ordinary fullness evicts LRU.
 - `Close` rejects new calls, cancels and joins the worker, and waits for admitted calls. Repeated/concurrent

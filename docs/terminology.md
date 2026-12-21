@@ -78,6 +78,21 @@ fetches that may hit the OS page cache. **Process read bytes** count I/O charged
 by the operating system. Use **filesystem block**, **OS page cache** and
 **NBD overlay page** when describing those layers.
 
+## FIFO group results
+
+These terms describe [individual results](bounded-durability.md#individual-results-in-a-failed-group)
+after input validation, before and after publication.
+
+| ID | Term | Meaning in Tarp | Lean and Go |
+| --- | --- | --- | --- |
+| G1 | FIFO group | A prefix of waiting calls, including the current leader, resolved in order under one writer gate. | `Tarp.Group.plan`, `commitQueue.take` |
+| G2 | Staged membership | Whether a key exists after earlier surviving records in this group. Even a staged deletion is a membership observation. | `Tarp.Group.prepare`, `DB.applyGroup` |
+| G3 | Participant | A call contributing at least one DATA record to the group. A strict rejection and a mixed no-op contribute none. | `Pending.records`, `commitRequest.writes` |
+| G4 | Dependent result | A result based on staged membership. For a strict rejection only lookups through the first missing key count. | `Pending.dependent`, `commitRequest.dependent` |
+| G5 | Caller outcome | Publication of this call's own change. `NotApplied` excludes it, `Committed` includes it, and `Unknown` requires reconciliation. | `Tarp.Group.reconcileOwn`, outer `OpError.Outcome` |
+| G6 | Predecessor failure | A failure of the publication on which a dependent rejection or no-op relied. An uncertain predecessor is observable through the cause chain. | `Tarp.Group.matchesUncertain`, `group-predecessor` |
+| G7 | Fail-stop | A failed DB handle rejects further operations until close and reopen. This condition is separate from the caller outcome. | `Tarp.Publisher.healthy`, `ErrUnhealthy` |
+
 ## Publication, maintenance and recovery
 
 | Term | What it selects, retains or produces |
